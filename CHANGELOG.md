@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.7.2 - VODKA Forked: fixes, nine upstream ports, launcher Play fix
+
+### Fixes
+- Play now launches with the frame generation you just picked (XeSS FG and the MFG unlocker were decided from the previous choice).
+- Delayed title tasks no longer wait behind a slow callback; idle thread-pool workers past four end after 30 s.
+- A view made straight into a descriptor table now counts as a change of that table, so draws cannot use its old contents.
+- A frame-rate change in F10 can no longer be lost to a race.
+- Launcher: no panic after an internal error; installer, titles and update tooltips say VODKA Forked.
+
+### Streaming and memory
+- New textures of a streaming burst are made by helper threads from 8 at a time (was 64), off the submission thread.
+- 16 GB cards keep up to 1 GiB of mip levels (was 512 MiB).
+
+### Upstream pull requests merged
+- #1436 Console log levels, #1327 missing-import crash message, #1343 DXC build fix, #1280 MFG-Unlocker not needed on RTX 50, #1396 F10 slider clicks, #1271 `LARP_UPSCALER_SCALE` words, #1392 crash-handler faults, #1423 release count, #1399 submit-ahead averages. Each is its author's work.
+
+### To try (opt-in)
+- `LARP_DEFER_TABLE_MIRRORS=1`: shorter global-table locks, aimed at the 7-11 ms list waits.
+- `LARP_SUBRENDER_WORKERS=5`: the game's own async compute stays on (the layer turns it off above 5 recording threads).
+
 ## 0.7.1 - VODKA Forked: performance work and upstream ports
 
 First release of VODKA Forked, an unofficial fork of skuza's VODKA (GPL-3.0). Not affiliated with or endorsed by skuza.
