@@ -1441,8 +1441,10 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
         && unsafe { list7.GetType() }
             == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
     if on_compute {
-        let g: Vec<Global> = globals.iter().map(sanitize_compute_global).collect();
-        let t: Vec<Texture> = textures.iter().map(sanitize_compute_texture).collect();
+        // On the stack: title barrier calls carry a handful of entries, and
+        // this ran two heap allocations per barrier on every compute list.
+        let g: smallvec::SmallVec<[Global; 8]> = globals.iter().map(sanitize_compute_global).collect();
+        let t: smallvec::SmallVec<[Texture; 8]> = textures.iter().map(sanitize_compute_texture).collect();
         let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
         let mut count = 0;
         if !g.is_empty() {

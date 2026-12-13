@@ -171,27 +171,6 @@ impl QueueAccounting {
         Some(WorkGuard(Some(Arc::clone(self))))
     }
 
-    fn wait_delay(&self, deadline: Instant) -> bool {
-        let mut term = lock(&self.term);
-        while !term.terminated {
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                return false;
-            };
-            if remaining.is_zero() {
-                return false;
-            }
-            let (guard, result) = self
-                .term_cv
-                .wait_timeout(term, remaining)
-                .unwrap_or_else(|e| e.into_inner());
-            term = guard;
-            if result.timed_out() {
-                return term.terminated;
-            }
-        }
-        true
-    }
-
     fn take_ready_termination_callbacks(
         self: &Arc<Self>,
         term: &mut TermState,
@@ -480,6 +459,123 @@ pub struct Queue {
     accounting: Arc<QueueAccounting>,
 }
 
+/// A task submitted with a delay, waiting on the delay thread.
+struct Delayed {
+    queue: Arc<Queue>,
+    port: u32,
+    task: ScheduledTask,
+}
+
+/// Items waiting for deadlines, earliest first, in submission order among
+/// equal deadlines.
+struct Delays<T> {
+    heap: std::collections::BinaryHeap<std::cmp::Reverse<(Instant, u64)>>,
+    items: HashMap<u64, T>,
+    next: u64,
+}
+
+impl<T> Default for Delays<T> {
+    fn default() -> Self {
+        Self { heap: Default::default(), items: HashMap::new(), next: 0 }
+    }
+}
+
+impl<T> Delays<T> {
+    fn push(&mut self, deadline: Instant, item: T) {
+        let id = self.next;
+        self.next += 1;
+        self.heap.push(std::cmp::Reverse((deadline, id)));
+        self.items.insert(id, item);
+    }
+
+    /// Items whose deadline is at or before `now`, in deadline order.
+    fn take_due(&mut self, now: Instant) -> Vec<T> {
+        let mut due = Vec::new();
+        while let Some(&std::cmp::Reverse((deadline, id))) = self.heap.peek() {
+            if deadline > now {
+                break;
+            }
+            self.heap.pop();
+            if let Some(item) = self.items.remove(&id) {
+                due.push(item);
+            }
+        }
+        due
+    }
+
+    /// Items `ended` says to end now (their heap entries are skipped later).
+    fn take_where(&mut self, ended: impl Fn(&T) -> bool) -> Vec<T> {
+        let ids: Vec<u64> = self.items.iter().filter(|(_, v)| ended(v)).map(|(&k, _)| k).collect();
+        ids.into_iter().filter_map(|id| self.items.remove(&id)).collect()
+    }
+
+    /// The earliest deadline still waited for.
+    fn next_deadline(&mut self) -> Option<Instant> {
+        while let Some(&std::cmp::Reverse((deadline, id))) = self.heap.peek() {
+            if self.items.contains_key(&id) {
+                return Some(deadline);
+            }
+            self.heap.pop();
+        }
+        None
+    }
+}
+
+/// Delayed tasks of every queue, and the condition the delay thread waits on.
+static DELAYS: LazyLock<(Mutex<Delays<Delayed>>, Condvar)> = LazyLock::new(Default::default);
+
+/// One thread waits for every delayed task (a thread was started per delayed
+/// submission, each also bound and set up as a title thread).
+fn schedule_delayed(deadline: Instant, item: Delayed) {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        if let Err(e) = std::thread::Builder::new().name("larp-xtask-delay".into()).spawn(delay_thread) {
+            tracing::error!(error = %e, "xtaskqueue: the delay thread did not start");
+        }
+    });
+    let (delays, ready) = &*DELAYS;
+    lock(delays).push(deadline, item);
+    ready.notify_one();
+}
+
+/// Tells the delay thread to look for terminated queues now.
+fn wake_delays() {
+    DELAYS.1.notify_one();
+}
+
+fn delay_thread() {
+    // (It delivers: the title's monitor callbacks, and an immediate port's task.)
+    super::placement::title_thread();
+    let (delays, ready) = &*DELAYS;
+    let mut waiting = lock(delays);
+    loop {
+        let ended = waiting.take_where(|d| d.queue.is_terminated());
+        let due = waiting.take_due(Instant::now());
+        if !ended.is_empty() || !due.is_empty() {
+            drop(waiting);
+            for d in ended {
+                d.task.run(true);
+            }
+            for d in due {
+                if d.queue.is_terminated() {
+                    d.task.run(true);
+                } else if let Err(task) = d.queue.deliver(d.port, d.task) {
+                    task.run(true);
+                }
+            }
+            waiting = lock(delays);
+            continue;
+        }
+        waiting = match waiting.next_deadline() {
+            Some(at) => {
+                let wait = at.saturating_duration_since(Instant::now());
+                ready.wait_timeout(waiting, wait).unwrap_or_else(|e| e.into_inner()).0
+            }
+            None => ready.wait(waiting).unwrap_or_else(|e| e.into_inner()),
+        };
+    }
+}
+
 impl Queue {
     fn new(ports: [Arc<Port>; 2]) -> Arc<Queue> {
         Arc::new(Queue {
@@ -507,17 +603,8 @@ impl Queue {
                 return E_ABORT;
             }
         } else {
-            let queue = self.clone();
             let deadline = Instant::now() + Duration::from_millis(delay_ms.into());
-            std::thread::spawn(move || {
-                // (It delivers: the title's monitor callbacks, and an immediate port's task.)
-                super::placement::title_thread();
-                if queue.accounting.wait_delay(deadline) {
-                    scheduled.run(true);
-                } else if let Err(scheduled) = queue.deliver(port, scheduled) {
-                    scheduled.run(true);
-                }
-            });
+            schedule_delayed(deadline, Delayed { queue: self.clone(), port, task: scheduled });
         }
         S_OK
     }
@@ -525,8 +612,15 @@ impl Queue {
     /// Delivers `task` unless the queue was terminated; returns `Err(task)` if terminated.
     fn deliver(self: &Arc<Self>, port: u32, task: ScheduledTask) -> Result<(), ScheduledTask> {
         self.ports[port as usize].submit(task)?;
-        // Copied out: a monitor may unregister itself.
-        let monitors = lock(&self.monitors).clone();
+        // Copied out: a monitor may unregister itself. Most queues have
+        // none: no clone of the list for every task then.
+        let monitors = {
+            let monitors = lock(&self.monitors);
+            if monitors.is_empty() {
+                return Ok(());
+            }
+            monitors.clone()
+        };
         for (_, context, callback) in monitors {
             // SAFETY: stored from a `MonitorCallback` in `register_monitor`.
             let callback: MonitorCallback = unsafe { std::mem::transmute(callback) };
@@ -737,6 +831,8 @@ pub fn XTaskQueueTerminate(
         }
         accounting.term_cv.notify_all();
     }
+    // Delayed tasks of this queue end now, not at their deadlines.
+    wake_delays();
     let pending = queue.drain_pending_tasks();
     if !wait {
         if !pending.is_empty() {
@@ -1554,6 +1650,31 @@ static VTABLE: Methods<31> = Methods([
 mod tests {
     use super::*;
     use std::sync::Barrier;
+
+    #[test]
+    fn delays_come_due_in_deadline_then_submission_order() {
+        let t0 = Instant::now();
+        let mut d = Delays::default();
+        d.push(t0 + Duration::from_millis(20), "late");
+        d.push(t0 + Duration::from_millis(10), "first");
+        d.push(t0 + Duration::from_millis(10), "second");
+        assert_eq!(d.next_deadline(), Some(t0 + Duration::from_millis(10)));
+        assert!(d.take_due(t0).is_empty());
+        assert_eq!(d.take_due(t0 + Duration::from_millis(15)), vec!["first", "second"]);
+        assert_eq!(d.take_due(t0 + Duration::from_millis(20)), vec!["late"]);
+        assert_eq!(d.next_deadline(), None);
+    }
+
+    #[test]
+    fn delays_end_early_items_and_skip_their_deadlines() {
+        let t0 = Instant::now();
+        let mut d = Delays::default();
+        d.push(t0 + Duration::from_millis(5), 1);
+        d.push(t0 + Duration::from_millis(9), 2);
+        assert_eq!(d.take_where(|&v| v == 1), vec![1]);
+        assert_eq!(d.next_deadline(), Some(t0 + Duration::from_millis(9)));
+        assert_eq!(d.take_due(t0 + Duration::from_secs(1)), vec![2]);
+    }
 
     fn manual_queue() -> *const Queue {
         let mut q = std::ptr::null();

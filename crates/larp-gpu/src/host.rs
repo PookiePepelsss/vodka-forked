@@ -530,13 +530,48 @@ mod copy_span_tests {
 pub(crate) fn copy_line(frames: f64) {
     let c: [u64; 2 * COPY_CLASSES + 2] = std::array::from_fn(|i| COPY_COUNTS[i].swap(0, Ordering::Relaxed));
     let waits = COPY_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
-    if c.iter().all(|&v| v == 0) && waits == [0, 0] {
-        return;
-    }
+    let small = SMALL_ON_GRAPHICS.swap(0, Ordering::Relaxed);
+    let merged = crate::list::merged_syncs_taken();
+    let spilled = crate::list::spilled_taken();
+    let [reads_waited, read_wait_us, rewrites, rewrite_us, rewrite_most_us] = crate::list::table_locks_taken();
     let n = |v: u64| v as f64 / frames;
     let mb = |v: u64| v as f64 / 1e6 / frames;
     let class = |k: CopyClass| (n(c[2 * k as usize]), mb(c[2 * k as usize + 1]));
     let [h, o, t, w] = [CopyClass::Heap, CopyClass::Object, CopyClass::Taken, CopyClass::Pieces].map(class);
+    // For A/B runs (info, so release builds say it): what the copy queue
+    // costs the host queues and what it carries, what went on graphics
+    // instead, the full barriers left out as repeats, and the lists the
+    // spill translators took.
+    if waits != [0, 0] || small != 0 || merged != 0 || spilled != 0 || rewrites != 0 || reads_waited != 0 {
+        tracing::info!(
+            "perf: copy queue waits per frame {:.2} (not yet reached {:.2}); copies per frame (MB) heap {:.1} ({:.2}), \
+             objects {:.1} ({:.2}), taken {:.1} ({:.2}), pieces {:.1} ({:.2}); small uploads sent on graphics {:.2} \
+             (LARP_SMALL_ON_GRAPHICS); repeated full barriers left out {:.2} (LARP_MERGE_SYNCS); lists taken by spill \
+             translators {:.2} (LARP_THIN_SPILL); global table rewrites {:.2} holding {:.2} ms (longest {:.1} ms), \
+             translations waiting for one {:.2} for {:.2} ms",
+            n(waits[0]),
+            n(waits[1]),
+            h.0,
+            h.1,
+            o.0,
+            o.1,
+            t.0,
+            t.1,
+            w.0,
+            w.1,
+            n(small),
+            n(merged),
+            n(spilled),
+            n(rewrites),
+            rewrite_us as f64 / 1e3 / frames,
+            rewrite_most_us as f64 / 1e3,
+            n(reads_waited),
+            read_wait_us as f64 / 1e3 / frames,
+        );
+    }
+    if c.iter().all(|&v| v == 0) && waits == [0, 0] {
+        return;
+    }
     tracing::debug!(
         "the copy queue per frame: copies sent (MB) of the fed graphics heap {:.1} ({:.2}), of buffer objects {:.1} \
          ({:.2}), of taken buffers {:.1} ({:.2}), of pieces {:.1} ({:.2}); {:.1} lists, {:.1} fence \
@@ -1687,6 +1722,26 @@ pub fn set_frame_threads(count: usize) {
     FRAME_THREADS.store(count, Ordering::Relaxed);
 }
 
+/// Efficiency cores background workers are bound to (0: none, not hybrid or
+/// `LARP_BG_ECORES=0`), as the title's thread placement found them.
+static BACKGROUND_CORES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Records how many efficiency cores background workers are bound to.
+pub fn set_background_cores(count: usize) {
+    BACKGROUND_CORES.store(count, Ordering::Relaxed);
+}
+
+/// [`set_background_cores`]'s count.
+pub(crate) fn background_cores() -> usize {
+    BACKGROUND_CORES.load(Ordering::Relaxed)
+}
+
+/// Logical processors the title's frame threads are bound to (0: not bound
+/// or not yet placed).
+pub(crate) fn frame_threads_bound() -> usize {
+    FRAME_THREADS.load(Ordering::Relaxed)
+}
+
 /// Effective logical processor count for title/frame threads (`<=12T` guards use
 /// this so 6P+8E hybrid CPUs pinned to 12 P-core threads get 6-core protections).
 pub(crate) fn effective_frame_threads() -> usize {
@@ -1748,6 +1803,11 @@ pub(crate) fn note_hitch_us(slot: usize, us: u64) {
     if us > 0 && hitch_threshold_us() != 0 {
         HITCH_US[slot].fetch_add(us, Ordering::Relaxed);
     }
+}
+
+/// Whether long frames are reported (`LARP_HITCH_MS` not 0).
+pub(crate) fn hitch_enabled() -> bool {
+    hitch_threshold_us() != 0
 }
 
 fn hitch_threshold_us() -> u64 {
@@ -2359,8 +2419,8 @@ fn mark_fields(dirty: &std::sync::atomic::AtomicU16, bits: u16) {
 /// it (`crate::allocators`).
 pub(crate) struct HostList {
     pub(crate) list: ID3D12GraphicsCommandList,
-    /// The same list as `ID3D12GraphicsCommandList7`, for its `Barrier`
-    /// (`crate::barriers`): cast once when the list is made.
+    /// Queried once at construction. Use this for Barrier and inherited
+    /// recording methods instead of querying earlier list versions again.
     pub(crate) list7: ID3D12GraphicsCommandList7,
     /// True when this host list is backed by a `D3D12_COMMAND_LIST_TYPE_COMPUTE`
     /// allocator (`LARP_ASYNC_COMPUTE=1`).
@@ -2721,6 +2781,12 @@ fn plane_pass() -> Option<&'static PlanePass> {
     .as_ref()
 }
 
+/// The flags every FXC compile of the layer's own compute passes takes:
+/// `D3DCOMPILE_OPTIMIZATION_LEVEL3` (0 was FXC's default, level 1). Several
+/// of these passes (the card copies' hash and compare, the indirect clamp)
+/// run every submission.
+pub(crate) const FXC_FLAGS: u32 = 1 << 15;
+
 /// Compiles function `entry` of `source` for `target` with the system's
 /// compiler, as the indirect-argument clamp is (`crate::indirect`).
 pub(crate) fn compile(
@@ -2742,7 +2808,7 @@ pub(crate) fn compile(
             None,
             entry,
             target,
-            0,
+            crate::host::FXC_FLAGS,
             0,
             &mut code,
             Some(&mut errors),
@@ -3803,6 +3869,20 @@ struct HeapScatter {
 }
 
 static HEAP_SCATTER: OnceLock<Option<HeapScatter>> = OnceLock::new();
+
+/// The fewest copies of one drain that go through the scatter
+/// (`LARP_HEAP_SCATTER_MIN`, default 64, at least 1): fewer go to the copy
+/// queue. A 1440p city run drained ~45 heap copies a submission, under the
+/// default, so the scatter rarely ran.
+fn heap_scatter_least() -> usize {
+    static LEAST: OnceLock<usize> = OnceLock::new();
+    *LEAST.get_or_init(|| {
+        std::env::var("LARP_HEAP_SCATTER_MIN")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(64, |n| n.max(1))
+    })
+}
 
 fn heap_scatter_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -5781,8 +5861,10 @@ thread_local! {
     /// and ahead of the submission's lists ([`Host::card_before`]).
     static CARD_COPIES: std::cell::RefCell<Vec<CardCopy>> = const { std::cell::RefCell::new(Vec::new()) };
     /// The submitting thread's plan for the submission it prepares.
-    static PLANNED: std::cell::RefCell<std::collections::HashMap<usize, Planned>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
+    /// Keyed by step address and looked up for every step (~14,000 a
+    /// frame): the pointer hasher, not SipHash.
+    static PLANNED: std::cell::RefCell<FastMap<usize, Planned>> =
+        std::cell::RefCell::new(FastMap::default());
 }
 
 /// Whether the submission's plan takes `step` to the card.
@@ -5923,7 +6005,7 @@ fn plan_card_order(runs: &[&HostList]) {
         !c.writes_stay() && c.offset_in(from as u64).is_some() && c.left(from as u64) >= len as u64
     };
     let key = |c: &Arc<crate::shadow::Shadow>| Arc::as_ptr(c) as usize;
-    let mut plan: std::collections::HashMap<usize, Planned> = std::collections::HashMap::new();
+    let mut plan: FastMap<usize, Planned> = FastMap::default();
     // The buffers the card copies read and write: one list does them all,
     // and a buffer is not both (each stays in one state there).
     let mut reads: Vec<usize> = Vec::new();
@@ -6472,6 +6554,50 @@ pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
     LINE_MOVED.notify_one();
     RELAY_MOVED.notify_one();
     true
+}
+
+/// `LARP_FENCE_WAIT_EARLY=1` (opt-in, default off): a title queue's wait on
+/// a fence whose signal is already in the line of flights is released at
+/// once, ordered on the card behind those flights ([`late_signal_met`]),
+/// instead of waiting for the relay to land them and set the fence.
+pub(crate) fn fence_wait_early() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_FENCE_WAIT_EARLY")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "ON" | "true"));
+        tracing::info!(on, "queues: fence waits met by signals in the air (LARP_FENCE_WAIT_EARLY)");
+        on
+    })
+}
+
+/// A queue stands at a wait for `fence` to reach `value`, which it has not:
+/// whether a signal of `fence` to `value` or more is in the line of flights
+/// ([`Late::Signal`]), so the wait is met once every flight queued before
+/// that signal has run. If so: per host queue (`crate::queues`) the
+/// highest fence value of those flights, which the part behind the wait
+/// goes behind on the card (the same answer as [`late_met`]). The flights
+/// before the signal are taken whole, whichever title queue sent them:
+/// more order than the title asked for, never less. `None` when no such
+/// signal is queued, or when none of the flights it follows is in the line
+/// (a settle under way holds them, and their fence values are not known
+/// here): the wait then stands as before.
+pub(crate) fn late_signal_met(fence: crate::object::This, value: u64) -> Option<[u64; 2]> {
+    let line = line();
+    let mut after = [0u64; 2];
+    let mut any = false;
+    for item in &line.line {
+        match item {
+            Late::Run(f) => {
+                after[f.queue] = after[f.queue].max(f.fence);
+                any = true;
+            }
+            Late::Signal(f, v) if f.as_this() == fence && *v >= value => {
+                return any.then_some(after);
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// A queue stands at `wait`, which memory does not meet now ([`late`]):
@@ -7838,7 +7964,15 @@ impl Host {
         if owned.is_empty() {
             return;
         }
-        let (owned, up): (Vec<_>, Vec<_>) = owned.into_iter().partition(|send| send.copy.readback().is_some());
+        let (mut owned, mut up): (Vec<_>, Vec<_>) = owned.into_iter().partition(|send| send.copy.readback().is_some());
+        // A few small uploads: on the graphics queue with the readback
+        // objects' (one list, ordered for compute by the graphics sends'
+        // fence), not on the copy queue that every later submission of both
+        // host queues then waits for (`LARP_SMALL_ON_GRAPHICS`).
+        if !up.is_empty() && small_on_graphics(up.iter().map(|send| send.len).sum()) {
+            owned.append(&mut up);
+            SMALL_ON_GRAPHICS.fetch_add(1, Ordering::Relaxed);
+        }
         // Flush any pending alias-pool tile mappings on the graphics queue
         // ahead of uploads into newly created tiled alias-pool buffers
         // (`shadow::owned_copy`), and order the copy queue behind `tiles_fence`
@@ -7977,7 +8111,7 @@ impl Host {
         copies: &[CopyUp<&ID3D12Resource>],
         prelude: Option<&mut PreludeSends>,
     ) -> bool {
-        if copies.len() < 64 || !heap_scatter_on() {
+        if copies.len() < heap_scatter_least() || !heap_scatter_on() {
             return false;
         }
         let dst = copies[0].to;
@@ -8276,10 +8410,13 @@ impl Host {
         let _zone = larp_tracy::zone!("texture_send");
         // The mip handles' first: a handle's slots are made again after its
         // texture's copies, under the same holds.
+        crate::submitzones::to(crate::submitzones::Place::TexMips);
         self.mips_send(number, coalesce.as_deref_mut());
+        crate::submitzones::to(crate::submitzones::Place::TexDrain);
         if let Some(drained) = crate::texevents::take() {
             self.texture_drain(number, drained, coalesce);
         }
+        crate::submitzones::to(crate::submitzones::Place::TexFlips);
         let due = crate::texevents::due();
         if !due.is_empty() {
             let began = std::time::Instant::now();
@@ -8431,6 +8568,7 @@ impl Host {
             return;
         }
         let _zone = larp_tracy::zone!("mips: the handles' copies");
+        crate::submitzones::to(crate::submitzones::Place::TexMake);
         crate::mips::prepare_burst(&ops);
         struct Seen {
             hosted: std::sync::Arc<Hosted>,
@@ -8508,6 +8646,9 @@ impl Host {
                 }
             }
         }
+        // The textures are looked up (and made); the copies' recording is
+        // `mips_send`'s own again.
+        crate::submitzones::to(crate::submitzones::Place::TexMips);
         // SAFETY: the list's last submission finished; live textures and
         // upload buffers (retired below, held until then), footprints and
         // subresources inside them.
@@ -8874,7 +9015,7 @@ impl Host {
                 None,
                 windows::core::s!("main"),
                 windows::core::s!("cs_5_1"),
-                0,
+                crate::host::FXC_FLAGS,
                 0,
                 &mut code,
                 Some(&mut errors),
@@ -8944,7 +9085,7 @@ impl Host {
                     None,
                     windows::core::s!("main"),
                     windows::core::s!("cs_5_1"),
-                    0,
+                    crate::host::FXC_FLAGS,
                     0,
                     &mut code,
                     None,
@@ -10509,7 +10650,7 @@ impl Host {
                 need = (value, why);
             }
         };
-        if setup {
+        if setup && crate::queues::setup_cross_queue() {
             raise(self.signalled[GRAPHICS].load(Ordering::Acquire), crate::queues::WHY_SETUP);
         }
         raise(self.sends_at.load(Ordering::Acquire), crate::queues::WHY_SEND);
@@ -10538,7 +10679,7 @@ impl Host {
                 need = (value, why);
             }
         };
-        if setup {
+        if setup && crate::queues::setup_cross_queue() {
             raise(self.signalled[GRAPHICS].load(Ordering::Acquire), crate::queues::WHY_SETUP);
         }
         raise(self.sends_at.load(Ordering::Acquire), crate::queues::WHY_SEND);
@@ -10896,7 +11037,7 @@ impl Host {
                 crate::queues::repeated(queue, repeat.syncs, repeat.worked);
             }
         }
-        if setup && queue == crate::queues::GRAPHICS {
+        if setup && queue == crate::queues::GRAPHICS && crate::queues::setup_cross_queue() {
             self.order(crate::queues::GRAPHICS, submitted[crate::queues::COMPUTE], crate::queues::WHY_SETUP);
         }
         // Coalesce pre-submission `GRAPHICS` helper lists into the submission's
@@ -10946,14 +11087,16 @@ impl Host {
         // covers writes announced during preparation. It can share the copy
         // fence with this drain if neither needs an early graphics wait.
         if crate::heapfeed::queued() {
-            crate::submitzones::to(crate::submitzones::Place::SmallSend);
+            crate::submitzones::to(crate::submitzones::Place::HeapSend);
             self.heap_send(this_submission, prelude_sends.as_mut());
         }
         if !own {
             // Drain any already-queued piece and owned buffer uploads early and
             // signal the copy queue immediately so copy DMA overlaps submission prep
             // (OceanDrive 58d4718b8b).
+            crate::submitzones::to(crate::submitzones::Place::PiecesSend);
             self.pieces_send(this_submission);
+            crate::submitzones::to(crate::submitzones::Place::SmallSend);
             if crate::shadow::owned_sends_waiting() {
                 self.small_send(this_submission, prelude_sends.as_mut());
             }
@@ -11245,12 +11388,14 @@ impl Host {
         }
         // Drain the fed-heap writes announced during preparation. The
         // submission's lists run behind both the scatter and copy queues.
+        crate::submitzones::to(crate::submitzones::Place::HeapSend);
         if crate::heapfeed::queued() {
             self.heap_send(this_submission, prelude_sends.as_mut());
         }
         // `LARP_HEAP_DIRECT` / `LARP_OBJECT_DIRECT`: past the last take of
         // queued heap copies and object uploads, cut this submission so writes
         // in place decided before it land before the GPU sees it.
+        crate::submitzones::to(crate::submitzones::Place::HeapCut);
         crate::heapfeed::cut(this_submission);
         // P0: `EXECUTED` must reach this cut on every path past it; fired
         // after the execute below, with the drop as backstop.
@@ -11261,6 +11406,7 @@ impl Host {
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
+        crate::submitzones::to(crate::submitzones::Place::TileMaps);
         crate::sparse::send(self);
         // Tile mappings of the alias pool's reserved copies (`crate::poolheap`),
         // likewise ahead of the lists (larpcity/larp#5693).
@@ -13318,7 +13464,6 @@ impl HostList {
     /// atomics, at least two in a row for every clamp; in mapped memory on
     /// a card of its own each of them crosses the bus.
     fn make_card_budget(&self) -> Option<ID3D12Resource> {
-        self.list.cast::<ID3D12GraphicsCommandList2>().ok()?;
         let buffer = host()?.uav_buffer(Pool::Bind, 256)?;
         name(&buffer, || "indirect budget".to_owned());
         Some(buffer)
@@ -13328,9 +13473,6 @@ impl HostList {
     /// copy of the budget: common, written as a copy, then left for
     /// unordered access until the list closes ([`HostList::card_budget_out`]).
     fn zero_card_budget(&self, card: &ID3D12Resource) {
-        let Ok(list2) = self.list.cast::<ID3D12GraphicsCommandList2>() else {
-            return;
-        };
         // SAFETY: a live buffer.
         let at = unsafe { card.GetGPUVirtualAddress() };
         let zeros = [0u64, 4, 8, 12, 16, 20, 24, 28, 32, 36].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
@@ -13345,7 +13487,7 @@ impl HostList {
                 D3D12_RESOURCE_STATE_COMMON,
                 D3D12_RESOURCE_STATE_COPY_DEST,
             )]);
-            list2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
+            self.list7.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
             self.list.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_DEST,
@@ -13883,7 +14025,8 @@ struct Batch {
     /// the heap's buffers ready adds some 4,100 copies, and searching them
     /// for every refresh of a submission was tens of millions of
     /// comparisons a frame.
-    index: std::collections::HashMap<usize, usize>,
+    /// Keyed by `Arc` pointer: the pointer hasher, not SipHash.
+    index: FastMap<usize, usize>,
 }
 
 /// What a batch has gathered for one copy.
@@ -14681,6 +14824,50 @@ impl Host {
     }
 }
 
+/// Submissions whose small uploads went on the graphics queue
+/// ([`small_on_graphics`]).
+static SMALL_ON_GRAPHICS: AtomicU64 = AtomicU64::new(0);
+
+/// `LARP_SMALL_ON_GRAPHICS` (on by default up to 1024 KiB; `0` or `off`
+/// disables, a number is the limit in KiB): whether a submission's
+/// buffer-object and taken-buffer uploads of `bytes` in all go on the
+/// graphics queue instead of the copy queue. A 1440p city run: the upload
+/// stage of long frames from 5-9 ms to ~2 ms, +2 % frames, +3 % 1% low.
+fn small_on_graphics(bytes: u64) -> bool {
+    static LIMIT: OnceLock<u64> = OnceLock::new();
+    let limit = *LIMIT.get_or_init(|| {
+        let limit = small_on_graphics_limit(std::env::var("LARP_SMALL_ON_GRAPHICS").ok().as_deref());
+        tracing::info!(kib = limit >> 10, "small uploads on the graphics queue up to (LARP_SMALL_ON_GRAPHICS; 0: off)");
+        limit
+    });
+    bytes <= limit
+}
+
+/// [`small_on_graphics`]'s limit in bytes from the variable (0: off).
+fn small_on_graphics_limit(value: Option<&str>) -> u64 {
+    match value.map(str::trim) {
+        Some("0" | "off" | "OFF") => 0,
+        None | Some("" | "1" | "on" | "ON" | "true") => 1024 << 10,
+        Some(kib) => kib.parse::<u64>().map_or(0, |k| k.min(64 << 10) << 10),
+    }
+}
+
+#[cfg(test)]
+mod small_on_graphics_tests {
+    use super::small_on_graphics_limit;
+
+    #[test]
+    fn on_unless_turned_off_and_kib_when_given() {
+        assert_eq!(small_on_graphics_limit(None), 1 << 20);
+        assert_eq!(small_on_graphics_limit(Some("0")), 0);
+        assert_eq!(small_on_graphics_limit(Some("off")), 0);
+        assert_eq!(small_on_graphics_limit(Some("junk")), 0);
+        assert_eq!(small_on_graphics_limit(Some("1")), 1 << 20);
+        assert_eq!(small_on_graphics_limit(Some(" 256 ")), 256 << 10);
+        assert_eq!(small_on_graphics_limit(Some("999999")), 64 << 20);
+    }
+}
+
 /// The swap chain formats a presented texture can be copied into: its own
 /// family's.
 fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
@@ -14695,11 +14882,25 @@ fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 
 const BUFFERS: u32 = 2;
 
+/// The swap chain's buffer count without frame generation:
+/// `LARP_SWAP_BUFFERS` (2 to 4), else [`BUFFERS`]. Three keeps the card fed
+/// when GPU-bound (a present no longer blocks while both buffers are
+/// queued) at the cost of up to a frame of latency.
+fn own_buffers() -> u32 {
+    static N: OnceLock<u32> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("LARP_SWAP_BUFFERS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .map_or(BUFFERS, |n| n.clamp(2, 4))
+    })
+}
+
 fn buffers() -> u32 {
     if !crate::xefg::on() && crate::streamline::active() {
         crate::streamline::buffers()
     } else {
-        BUFFERS
+        own_buffers()
     }
 }
 
@@ -14714,7 +14915,56 @@ static TEARING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 /// The swap chain's flags, at its making and at every resize (which must
 /// name them again).
 fn swap_chain_flags() -> DXGI_SWAP_CHAIN_FLAG {
-    if TEARING.load(Ordering::Relaxed) { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) }
+    let tearing =
+        if TEARING.load(Ordering::Relaxed) { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) };
+    if LATENCY_FLAG.load(Ordering::Relaxed) {
+        DXGI_SWAP_CHAIN_FLAG(tearing.0 | DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0)
+    } else {
+        tearing
+    }
+}
+
+/// The swap chain's frame-latency waitable object (`LARP_LATENCY_WAIT=1`,
+/// opt-in), as a handle value; 0 when not in use. Set at the swap chain's
+/// making, only without frame generation (Streamline's and XeSS's swap
+/// chains take the presents then).
+static LATENCY_WAIT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Whether the swap chain was made with the waitable flag: kept apart from
+/// the handle, as every `ResizeBuffers` must pass the flags it was made with.
+static LATENCY_FLAG: AtomicBool = AtomicBool::new(false);
+
+/// Whether the waitable swap chain is asked for, and the most frames DXGI
+/// may queue (`LARP_MAX_FRAME_LATENCY`, 1 to 4, default 2).
+fn latency_wait_asked() -> Option<u32> {
+    static ASKED: OnceLock<Option<u32>> = OnceLock::new();
+    *ASKED.get_or_init(|| {
+        if !std::env::var("LARP_LATENCY_WAIT").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "ON" | "true")) {
+            return None;
+        }
+        let most = std::env::var("LARP_MAX_FRAME_LATENCY")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .map_or(2, |n| n.clamp(1, 4));
+        Some(most)
+    })
+}
+
+/// Before a present takes a back buffer: waits (at most 100 ms, so a lost
+/// signal never stalls the title) until DXGI has room under the maximum
+/// frame latency, so presents never pile up inside `Present` and the CPU
+/// starts no frame more than that many ahead of the screen.
+fn wait_for_latency_room() {
+    let handle = LATENCY_WAIT.load(Ordering::Relaxed);
+    if handle == 0 {
+        return;
+    }
+    let started = std::time::Instant::now();
+    // SAFETY: the swap chain's waitable object, alive with the swap chain
+    // (never closed while it is in use).
+    unsafe {
+        windows::Win32::System::Threading::WaitForSingleObjectEx(HANDLE(handle as *mut _), 100, true);
+    }
+    note_hitch_us(HITCH_PRESENT, started.elapsed().as_micros() as u64);
 }
 
 /// The flags of a present at interval 0 ([`TEARING`]).
@@ -14992,6 +15242,9 @@ impl Meter {
     fn frame(&mut self, hwnd: HWND) {
         let now = std::time::Instant::now();
         let h_us = HITCH_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+        // The submission stages' times over the same frame (taken every
+        // frame, so a hitch shows only its own).
+        let prep_us = crate::submitzones::prep_taken();
         let drawn_now = crate::draw::drawn();
         let frame_draws = drawn_now.saturating_sub(HITCH_DRAWN_PREV.swap(drawn_now, Ordering::Relaxed));
         let thresh = hitch_threshold_us();
@@ -15014,6 +15267,7 @@ impl Meter {
                     present_ms = format_args!("{:.1}", h_us[HITCH_PRESENT] as f64 / 1e3),
                     dlssfg_ms = format_args!("{:.1}", h_us[HITCH_DLSSFG] as f64 / 1e3),
                     prep_ms = format_args!("{:.1}", h_us[HITCH_PREP] as f64 / 1e3),
+                    prep_top = %crate::submitzones::prep_top(&prep_us),
                     pre_prep_ms = format_args!("{:.1}", h_us[HITCH_PRE_PREP] as f64 / 1e3),
                     gpu_wait_ms = format_args!("{:.1}", h_us[HITCH_GPU_WAIT] as f64 / 1e3),
                     thin_wait_ms = format_args!("{:.1}", h_us[HITCH_THIN_WAIT] as f64 / 1e3),
@@ -15224,6 +15478,16 @@ impl Meter {
         let drops = crate::pipeline::take_drops();
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
+            // For A/B runs (info, so release builds say it): the extra waits
+            // for the card that fetching shader writes of card copies costs.
+            if card[5] != 0 {
+                tracing::info!(
+                    "perf: card copy fetches per frame {:.2}, each a wait for the card, {:.2} ms a frame, {:.2} MB a frame",
+                    card[5] as f64 / frames,
+                    card[6] as f64 / 1e3 / frames,
+                    card[4] as f64 / 1e6 / frames,
+                );
+            }
             self.intervals_line();
             crate::submitahead::line(frames);
             crate::reflex::line();
@@ -15528,6 +15792,7 @@ impl Host {
         }
         // SAFETY: our swap chain, list and a live source texture.
         unsafe {
+            wait_for_latency_room();
             let index = p.swap_chain.GetCurrentBackBufferIndex();
             let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
                 return None;
@@ -15754,6 +16019,10 @@ impl Host {
                 !no_tearing && !oversized && asked.is_ok() && tearing.as_bool(),
                 Ordering::Relaxed,
             );
+            // Asked for, and no frame generation's swap chain in the way: the
+            // flag first (the swap chain is made with it), the handle after.
+            let latency_most = latency_wait_asked().filter(|_| !crate::xefg::on() && !crate::streamline::active());
+            LATENCY_FLAG.store(latency_most.is_some(), Ordering::Relaxed);
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -15778,6 +16047,22 @@ impl Host {
                     .cast::<IDXGISwapChain3>()?
             };
             crate::hdr::apply_swap_chain(&swap_chain, format);
+            if let Some(most) = latency_most {
+                let waitable = swap_chain.cast::<IDXGISwapChain2>().and_then(|s2| {
+                    s2.SetMaximumFrameLatency(most)?;
+                    Ok(s2.GetFrameLatencyWaitableObject())
+                });
+                match waitable {
+                    Ok(handle) if !handle.is_invalid() => {
+                        LATENCY_WAIT.store(handle.0 as usize, Ordering::Relaxed);
+                        tracing::info!(most, "swap chain: frame-latency waitable object in use (LARP_LATENCY_WAIT)");
+                    }
+                    other => {
+                        LATENCY_WAIT.store(0, Ordering::Relaxed);
+                        tracing::warn!(?other, "swap chain: no frame-latency waitable object; presents as before");
+                    }
+                }
+            }
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
             // state, where a flip-model swap chain presents nothing until
             // its buffers are made again for the screen; ours follow the

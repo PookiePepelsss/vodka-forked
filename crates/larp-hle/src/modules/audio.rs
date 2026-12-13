@@ -1062,7 +1062,12 @@ fn wake_decoder_slot(index: u32) {
                         #[cfg(feature = "diagnostics")]
                         let rested = Instant::now();
                         // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
-                        std::thread::park_timeout(Duration::from_millis(2));
+                        // With no context enabled there is nothing to pace:
+                        // an enable or a read unparks the worker
+                        // (`wake_decoder_slot`), so rest longer instead of
+                        // waking 500 times a second at time-critical priority.
+                        let rest = if _active == 0 { Duration::from_millis(50) } else { Duration::from_millis(2) };
+                        std::thread::park_timeout(rest);
                         #[cfg(feature = "diagnostics")]
                         if _active > 0 {
                             count::REST_US.fetch_max(rested.elapsed().as_micros() as u64, Ordering::Relaxed);

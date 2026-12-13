@@ -60,6 +60,10 @@ windows-sys = { workspace = true, features = [
 diagnostics = ["larp-gpu/diagnostics", "larp-loader/diagnostics"]
 # NVIDIA's Aftermath (`larp-gpu` `aftermath.rs`).
 aftermath = ["larp-gpu/aftermath"]
+# PGO instrumentation (`scripts/build-pgo.ps1`): write the LLVM profile before
+# the title ends the process with `TerminateProcess`, which skips atexit.
+# Only with `-Cprofile-generate`; links against the profiler runtime.
+pgo = []
 
 [lints]
 workspace = true

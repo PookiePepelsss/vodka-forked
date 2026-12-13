@@ -20,11 +20,12 @@ mod history;
 mod install;
 pub use history::previous_releases;
 
-pub const REPO: &str = "skuza-oss/vodka";
+pub const REPO: &str = "PookiePepelsss/vodka-forked";
 
-/// Where releases are published. GitHub is asked first; the mirror on
-/// git.gtahub.st (Forgejo, same release JSON shape) is used when GitHub
-/// cannot be reached or its download fails.
+/// Where releases are published: the fork's GitHub releases. (Upstream
+/// VODKA also asks a mirror on git.gtahub.st; that mirror carries the
+/// official builds, which would replace this fork's, so the fork's second
+/// try is GitHub again.)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
     GitHub,
@@ -35,21 +36,19 @@ impl Source {
     fn name(self) -> &'static str {
         match self {
             Source::GitHub => "GitHub",
-            Source::Mirror => "git.gtahub.st",
+            Source::Mirror => "GitHub (retry)",
         }
     }
 
     fn api(self) -> &'static str {
         match self {
-            Source::GitHub => "https://api.github.com/repos/skuza-oss/vodka/releases",
-            Source::Mirror => "https://git.gtahub.st/api/v1/repos/skuza/vodka/releases",
+            Source::GitHub | Source::Mirror => "https://api.github.com/repos/PookiePepelsss/vodka-forked/releases",
         }
     }
 
     fn page(self) -> String {
         match self {
-            Source::GitHub => format!("https://github.com/{REPO}/releases"),
-            Source::Mirror => "https://git.gtahub.st/skuza/vodka/releases".to_owned(),
+            Source::GitHub | Source::Mirror => format!("https://github.com/{REPO}/releases"),
         }
     }
 }
@@ -247,7 +246,6 @@ fn allowed_update_url(url: &str) -> bool {
             | "objects.githubusercontent.com"
             | "release-assets.githubusercontent.com"
             | "uploads.github.com"
-            | "git.gtahub.st"
     )
 }
 
@@ -290,7 +288,7 @@ pub fn check() -> Result<UpdateInfo> {
     match check_source(Source::GitHub) {
         Ok(info) => Ok(info),
         Err(github) => check_source(Source::Mirror).map_err(|mirror| {
-            anyhow!("Could not check for updates. GitHub: {github:#}. git.gtahub.st: {mirror:#}")
+            anyhow!("Could not check for updates. GitHub: {github:#}. Retry: {mirror:#}")
         }),
     }
 }
@@ -887,13 +885,14 @@ mod tests {
     #[test]
     fn allowed_github_hosts_rejects_untrusted_urls() {
         assert!(allowed_update_url(
-            "https://github.com/skuza-oss/vodka/releases/download/v0.2.0/vodka-win64.zip"
+            "https://github.com/PookiePepelsss/vodka-forked/releases/download/v0.2.0/vodka-win64.zip"
         ));
         assert!(allowed_update_url(
             "https://objects.githubusercontent.com/abc/vodka-win64.zip"
         ));
-        assert!(!allowed_update_url("http://github.com/skuza-oss/vodka"));
-        assert!(allowed_update_url(
+        assert!(!allowed_update_url("http://github.com/PookiePepelsss/vodka-forked"));
+        // The upstream mirror's builds are not this fork's.
+        assert!(!allowed_update_url(
             "https://git.gtahub.st/attachments/0b5a598c-ceb8-453a-b96b-795148bcf850"
         ));
         assert!(!allowed_update_url("https://git.gtahub.st.evil.example/x.zip"));
@@ -905,7 +904,7 @@ mod tests {
     #[ignore]
     fn mirror_release_is_usable() {
         let info = check_source(Source::Mirror).expect("mirror answers");
-        assert_eq!(info.source, "git.gtahub.st");
+        assert_eq!(info.source, "GitHub (retry)");
         assert!(info.asset_url.as_deref().is_some_and(allowed_update_url));
         assert!(info.checksums_url.as_deref().is_some_and(allowed_update_url));
         println!("mirror latest v{} {:?}", info.latest_version, info.asset_url);

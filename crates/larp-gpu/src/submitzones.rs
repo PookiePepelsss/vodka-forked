@@ -42,6 +42,22 @@ pub(crate) enum Place {
     PiecesSend,
     TextureSend,
     SmallSend,
+    /// The fed heap's queued copies (`heap_send`).
+    HeapSend,
+    /// `heapfeed::cut`: the wait for writes in place to land.
+    HeapCut,
+    /// Tile mappings of reserved buffers and the alias pool (`sparse::send`,
+    /// `poolheap::send`).
+    TileMaps,
+    /// `texture_send`'s parts: the mip handles' copies (`mips_send`), the
+    /// texture events' drain (uploads, and textures made for them), and the
+    /// slots flipped to their textures (`mirror_now`) with the lingered ones.
+    TexMips,
+    /// Inside `mips_send`: its burst preparation and the textures looked up,
+    /// made where new (`Hosted::texture`).
+    TexMake,
+    TexDrain,
+    TexFlips,
     CardBefore,
     /// The host's `ExecuteCommandLists` of the lists, its `Signal`, the
     /// card clock's signal.
@@ -108,6 +124,13 @@ fn of(place: Place) -> Zone {
         Place::PiecesSend => at!("submit: pieces_send"),
         Place::TextureSend => at!("submit: texture_send"),
         Place::SmallSend => at!("submit: small_send"),
+        Place::HeapSend => at!("submit: heap_send"),
+        Place::HeapCut => at!("submit: heapfeed cut"),
+        Place::TileMaps => at!("submit: tile mappings"),
+        Place::TexMips => at!("submit: texture_send mips"),
+        Place::TexMake => at!("submit: texture_send mips, textures made"),
+        Place::TexDrain => at!("submit: texture_send drain"),
+        Place::TexFlips => at!("submit: texture_send flips"),
         Place::CardBefore => at!("submit: card_before"),
         Place::Execute => at!("submit: execute and signal"),
         Place::After => at!("submit: after the send"),
@@ -165,8 +188,93 @@ impl Drop for Opened {
     }
 }
 
+/// The submission stages timed for the hitch line ([`prep_taken`]): those
+/// from the lock up to the card copies' sends, each ended by the next stage
+/// inside the same submission.
+const TIMED: [(Place, &str); 20] = [
+    (Place::Lock, "lock"),
+    (Place::Plan, "plan"),
+    (Place::Blocked, "blocked"),
+    (Place::Sweep, "sweep"),
+    (Place::Begin, "begin"),
+    (Place::AskOnce, "ask_once"),
+    (Place::Steps, "steps"),
+    (Place::Preludes, "preludes"),
+    (Place::Flush, "flush"),
+    (Place::Snapshots, "snapshots"),
+    (Place::PiecesSend, "pieces_send"),
+    (Place::TextureSend, "texture_send"),
+    (Place::SmallSend, "small_send"),
+    (Place::HeapSend, "heap_send"),
+    (Place::HeapCut, "heap_cut"),
+    (Place::TileMaps, "tile_maps"),
+    (Place::TexMips, "tex_mips"),
+    (Place::TexMake, "tex_make"),
+    (Place::TexDrain, "tex_drain"),
+    (Place::TexFlips, "tex_flips"),
+];
+
+/// [`PREP_US`]'s slot of `CardBefore`, after the [`TIMED`] stages.
+const CARD_SLOT: usize = 20;
+
+/// Microseconds in each [`TIMED`] stage (by its place's number, and
+/// `CardBefore` at the end) since the last [`prep_taken`].
+static PREP_US: [std::sync::atomic::AtomicU64; CARD_SLOT + 1] = [const { std::sync::atomic::AtomicU64::new(0) }; CARD_SLOT + 1];
+
+thread_local! {
+    /// The timed stage this thread is in and when it began.
+    static TIMED_AT: std::cell::Cell<Option<(usize, std::time::Instant)>> = const { std::cell::Cell::new(None) };
+}
+
+/// The slot of [`PREP_US`] a place is timed in, if it is.
+fn timed_slot(place: Place) -> Option<usize> {
+    let n = place as usize;
+    if n <= Place::TexFlips as usize {
+        Some(n)
+    } else if matches!(place, Place::CardBefore) {
+        Some(CARD_SLOT)
+    } else {
+        None
+    }
+}
+
+/// The stage's time since its start goes to its slot, and `place` starts.
+/// Only while long frames are reported (`LARP_HITCH_MS`): a clock read per
+/// stage, a dozen a submission.
+fn time_stage(place: Place) {
+    if !crate::host::hitch_enabled() {
+        return;
+    }
+    let now = std::time::Instant::now();
+    if let Some((slot, began)) = TIMED_AT.get() {
+        PREP_US[slot].fetch_add(now.saturating_duration_since(began).as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+    TIMED_AT.set(timed_slot(place).map(|slot| (slot, now)));
+}
+
+/// The submission stages' microseconds since the last call, taken (every
+/// frame; [`prep_top`] names the longest when the frame was long).
+pub(crate) fn prep_taken() -> [u64; CARD_SLOT + 1] {
+    std::array::from_fn(|i| PREP_US[i].swap(0, std::sync::atomic::Ordering::Relaxed))
+}
+
+/// The three longest stages of `us` as `name:ms`; empty when none took 1 ms.
+pub(crate) fn prep_top(us: &[u64; CARD_SLOT + 1]) -> String {
+    let mut named: Vec<(&str, u64)> =
+        TIMED.iter().map(|&(p, name)| (name, us[p as usize])).chain([("card_before", us[CARD_SLOT])]).collect();
+    named.sort_by_key(|&(_, v)| std::cmp::Reverse(v));
+    named
+        .iter()
+        .take(3)
+        .filter(|&&(_, v)| v >= 1000)
+        .map(|&(name, v)| format!("{name}:{:.1}", v as f64 / 1e3))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 /// The next stage of a submission (or the next part of a place).
 pub(crate) fn to(place: Place) {
+    time_stage(place);
     if !larp_tracy::ON {
         return;
     }
@@ -192,4 +300,30 @@ pub(crate) fn within(kind: Kind) -> Zone {
 pub(crate) fn host<R>(f: impl FnOnce() -> R) -> R {
     let _host = within(Kind::Host);
     f()
+}
+
+#[cfg(test)]
+mod timed_tests {
+    use super::{CARD_SLOT, Place, TIMED, prep_top, timed_slot};
+
+    #[test]
+    fn every_timed_stage_has_its_own_slot_in_place_order() {
+        for (i, &(place, _)) in TIMED.iter().enumerate() {
+            assert_eq!(timed_slot(place), Some(i));
+        }
+        assert_eq!(timed_slot(Place::CardBefore), Some(CARD_SLOT));
+        assert_eq!(timed_slot(Place::Execute), None);
+        assert_eq!(timed_slot(Place::FrameWait), None);
+    }
+
+    #[test]
+    fn top_names_the_three_longest_over_a_millisecond() {
+        let mut us = [0u64; CARD_SLOT + 1];
+        us[Place::Steps as usize] = 12_300;
+        us[Place::Flush as usize] = 8_100;
+        us[CARD_SLOT] = 20_000;
+        us[Place::Lock as usize] = 900;
+        assert_eq!(prep_top(&us), "card_before:20.0,steps:12.3,flush:8.1");
+        assert_eq!(prep_top(&[0; CARD_SLOT + 1]), "");
+    }
 }

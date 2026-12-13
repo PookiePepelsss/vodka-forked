@@ -60,13 +60,27 @@ struct Opt {
     env: Option<(String, f64)>,
 }
 
+/// The frame-rate cap the layer puts in at `default`: the console's 30.
+/// The cap is also the least step of the title's game clock; left to the
+/// title's saved value (often 60 from its own menu) on a PC that cannot
+/// hold it, objects stepped on that clock (held items, interaction targets)
+/// fall behind the animation and clip. 20, 40 and 60 stay choosable.
+const DEFAULT_FRAME_RATE: f64 = 30.0;
+
 impl Opt {
+    /// What `default` puts in for this option, where the layer fixes one
+    /// for a field of the title's block (else the title's own value stays).
+    fn default_value(&self) -> Option<f64> {
+        (self.def.key == "frame_rate").then_some(DEFAULT_FRAME_RATE)
+    }
+
     /// The number this run writes, if any.
     fn written(&self) -> Option<f64> {
         self.env
             .as_ref()
             .map(|e| e.1)
             .or_else(|| self.running.map(|i| self.def.choices[i].value))
+            .or_else(|| self.default_value())
     }
 
     /// When a change takes effect in this run. One of the layer's own
@@ -92,6 +106,7 @@ impl Opt {
             }
             Some(i) => self.def.choices[i].text.to_owned(),
             None if let Some(ours) = self.def.target.layer_default() => format!("default ({ours})"),
+            None if let Some(v) = self.default_value() => format!("default ({})", self.number(v)),
             None => match self.title {
                 Some(v) => format!("title ({})", self.number(v)),
                 None => "title".to_owned(),
@@ -1126,7 +1141,7 @@ pub unsafe fn asking(manager: usize) {
                 pick.map_or("default", |i| o.def.choices[i].text)
             ));
         } else if o.def.target.in_block()
-            && let Some(v) = pick.map(|i| o.def.choices[i].value).or(o.title)
+            && let Some(v) = pick.map(|i| o.def.choices[i].value).or(o.default_value()).or(o.title)
         {
             // SAFETY: our copy, BLOCK_SIZE bytes.
             unsafe { put(block, o.def.target, v) };
@@ -1289,6 +1304,31 @@ mod tests {
         for invalid in ["", "0", "69", "121", "90.5", "NaN", "inf"] {
             assert_eq!(parse(def, invalid), None);
         }
+    }
+
+    #[test]
+    fn frame_rate_default_writes_30_over_the_titles_saved_cap() {
+        let def = SETTINGS.iter().find(|d| d.key == "frame_rate").unwrap();
+        let opt = Opt { def, wanted: None, running: None, queued: None, title: Some(60.0), env: None };
+        assert_eq!(opt.written(), Some(30.0));
+        assert_eq!(opt.text(None), "default (30)");
+    }
+
+    #[test]
+    fn frame_rate_choice_and_environment_still_win_over_the_default() {
+        let def = SETTINGS.iter().find(|d| d.key == "frame_rate").unwrap();
+        let sixty = def.choices.iter().position(|c| c.text == "60").unwrap();
+        let picked = Opt { def, wanted: Some(sixty), running: Some(sixty), queued: None, title: None, env: None };
+        assert_eq!(picked.written(), Some(60.0));
+        let from_env = Opt { def, wanted: None, running: None, queued: None, title: None, env: Some(("40".into(), 40.0)) };
+        assert_eq!(from_env.written(), Some(40.0));
+    }
+
+    #[test]
+    fn other_title_fields_keep_the_titles_value_at_default() {
+        let def = SETTINGS.iter().find(|d| d.key == "motion_blur").unwrap();
+        let opt = Opt { def, wanted: None, running: None, queued: None, title: Some(1.0), env: None };
+        assert_eq!(opt.written(), None);
     }
 
     #[test]

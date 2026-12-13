@@ -322,9 +322,27 @@ fn end() {
     super::gameinput::shutdown();
     // Compiled host pipelines kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();
+    write_pgo_profile();
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }
+
+/// An instrumented (`-Cprofile-generate`) build writes its profile at exit
+/// through atexit, which `TerminateProcess` skips: write it here instead.
+#[cfg(feature = "pgo")]
+fn write_pgo_profile() {
+    unsafe extern "C" {
+        /// The LLVM profiler runtime's explicit dump (0 on success).
+        fn __llvm_profile_write_file() -> i32;
+    }
+    // SAFETY: the profiler runtime is linked into every `-Cprofile-generate`
+    // build; the call only writes the counters to the configured directory.
+    let status = unsafe { __llvm_profile_write_file() };
+    tracing::info!(status, "pgo: profile written");
+}
+
+#[cfg(not(feature = "pgo"))]
+fn write_pgo_profile() {}
 
 pub(crate) fn module() -> HleModule {
     HleModule {

@@ -1977,15 +1977,44 @@ fn in_world_worker_cap() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
     *CAP.get_or_init(|| {
         let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let default = (logical / 6).clamp(1, 3);
+        let ecores = crate::host::background_cores();
         let cap = std::env::var("LARP_IN_WORLD_PIPELINE_WORKERS")
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
             .map(|n| n.max(1))
-            .unwrap_or(default);
-        tracing::info!(in_world_cap = cap, logical, "host pipeline workers: in-world concurrency cap");
+            .unwrap_or_else(|| in_world_default(logical, ecores));
+        tracing::info!(in_world_cap = cap, logical, ecores, "host pipeline workers: in-world concurrency cap");
         cap
     })
+}
+
+/// The in-world cap with nothing asked: `(logical / 6).clamp(1, 3)`, or, where
+/// in-world workers are bound to efficiency cores (`ecores` of them, Intel
+/// hybrid, `crate::host::background_thread`), one per such core up to 4. Those
+/// cores run nothing of the frame, so every one of them compiling shortens
+/// the wait of a draw for its pipeline (a hitch) without taking from it.
+fn in_world_default(logical: usize, ecores: usize) -> usize {
+    let spread = (logical / 6).clamp(1, 3);
+    if ecores >= 2 { spread.max(ecores.min(4)) } else { spread }
+}
+
+#[cfg(test)]
+mod in_world_tests {
+    use super::in_world_default;
+
+    #[test]
+    fn hybrid_cpus_compile_on_every_efficiency_core_up_to_four() {
+        // i5-13400F: 16 logical, 4 E-cores.
+        assert_eq!(in_world_default(16, 4), 4);
+        assert_eq!(in_world_default(32, 16), 4);
+    }
+
+    #[test]
+    fn others_keep_a_sixth_of_logical_processors() {
+        assert_eq!(in_world_default(12, 0), 2);
+        assert_eq!(in_world_default(32, 0), 3);
+        assert_eq!(in_world_default(4, 1), 1);
+    }
 }
 
 fn in_world_requested_cap() -> usize {

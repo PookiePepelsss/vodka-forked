@@ -508,7 +508,15 @@ fn drain_held(all: bool) {
                     Some(Held::Wait(fence, value))
                         if !all && crate::fence::value(fence.as_this()) < *value =>
                     {
-                        break;
+                        // A signal of it already in the line of flights:
+                        // released now, behind those flights on the card.
+                        match crate::host::fence_wait_early()
+                            .then(|| crate::host::late_signal_met(fence.as_this(), *value))
+                            .flatten()
+                        {
+                            Some(after) => Some(after),
+                            None => break,
+                        }
                     }
                     Some(Held::Value(wait)) => match value_met(wait) {
                         None if !all => {
@@ -520,7 +528,17 @@ fn drain_held(all: bool) {
                     Some(_) => None,
                 };
                 match held.pop_front().expect("the queue holds the entry just checked") {
-                    Held::Wait(..) => {}
+                    Held::Wait(..) => {
+                        // Met by a signal in the air (`late_signal_met`): the
+                        // part behind the wait goes behind those flights.
+                        if let Some(after) = met
+                            && let Some(Held::Run(_, _, behind)) = held.iter_mut().find(|h| matches!(h, Held::Run(..)))
+                        {
+                            for (b, a) in behind.iter_mut().zip(after) {
+                                *b = (*b).max(a);
+                            }
+                        }
+                    }
                     Held::Value(wait) => {
                         // The part behind the wait goes behind the write
                         // that meets it, on whichever host queue.

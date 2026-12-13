@@ -323,8 +323,18 @@ impl Front {
             recording.clone().run_guarded();
             return;
         }
-        held(&READY).push_back(recording.clone());
+        let backlog = {
+            let mut ready = held(&READY);
+            ready.push_back(recording.clone());
+            ready.len()
+        };
         WORK.notify_one();
+        // More queued than the fast translators are taking: a spill thread
+        // helps ([`spill_take`]). Its own condition, so it never takes a
+        // wakeup meant for a fast translator.
+        if backlog >= SPILL_BACKLOG {
+            SPILL.notify_one();
+        }
     }
 
     fn close(&mut self) {
@@ -448,6 +458,10 @@ fn give_back_to(streams: Vec<Vec<u64>>, pool: &Mutex<Pool>) {
 /// Recordings with words to translate, waiting for a thread.
 static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
 static WORK: Condvar = Condvar::new();
+/// Wakes the spill translators ([`spill_count`]) when work backs up.
+static SPILL: Condvar = Condvar::new();
+/// Queued recordings from which a spill translator takes one.
+const SPILL_BACKLOG: usize = 2;
 
 // Ordinary hand-offs stay FIFO. A worker draining a long background list
 // checks for blocked submissions only between complete chunks (#811).
@@ -907,31 +921,118 @@ thread_local! {
     static TRANSLATOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-fn threads() -> usize {
-    if let Ok(raw) = std::env::var("LARP_THIN_THREADS")
-        && let Ok(n) = raw.trim().parse::<usize>()
-        && n >= 1
-    {
-        return n.min(MOST_THREADS);
+/// How many translator threads and whether they bind to the frame (fast)
+/// cores, from `LARP_THIN_THREADS` (`threads`), `LARP_THIN_CORES`
+/// (`cores`), the logical processor count and how many of them the title's
+/// frame threads are bound to (`bound`, 0: not bound).
+///
+/// Unset `LARP_THIN_CORES`: bound to the fast cores when the title's are a
+/// strict subset of the machine (Intel hybrid: P-cores), since the
+/// translators are frame-critical (the title waits on them) and unbound
+/// they float onto E-cores. Their count then follows the bound cores.
+fn placement(threads: Option<&str>, cores: Option<&str>, cpus: usize, bound: usize) -> (usize, bool) {
+    let fast = match cores.map(str::trim) {
+        Some(v) if ["1", "fast", "pcores"].iter().any(|k| v.eq_ignore_ascii_case(k)) => true,
+        Some(v) if ["0", "off", "all", "free"].iter().any(|k| v.eq_ignore_ascii_case(k)) => false,
+        _ => bound > 0 && bound < cpus,
+    };
+    if let Some(n) = threads.and_then(|raw| raw.trim().parse::<usize>().ok()).filter(|&n| n >= 1) {
+        return (n.min(MOST_THREADS), fast);
     }
-    let cpus = std::thread::available_parallelism().map_or(8, |n| n.get());
+    let cores = if fast && bound > 0 { bound } else { cpus };
     // Empirical 6C/12T A/B benchmark (Ryzen 6C/12T city pure-CPU): 6 translators
     // hit 43.00 median FPS (23.30 ms, cpu_med 6.00 ms) vs 40.80 FPS with 10
     // (+2.20 FPS / +5.4%) because 10 translators oversubscribe 6 physical cores
     // alongside the Xbox title threads. Half logical cores (6 on 12T, 8 on 16T+)
     // keeps both title and translator threads off each other's cores.
-    (cpus / 2).clamp(2, 8)
+    ((cores / 2).clamp(2, 8), fast)
 }
 
+/// [`placement`] for this run, decided once so the lane count and the
+/// threads started always agree.
+fn placed() -> (usize, bool) {
+    static PLACED: std::sync::OnceLock<(usize, bool)> = std::sync::OnceLock::new();
+    *PLACED.get_or_init(|| {
+        placement(
+            std::env::var("LARP_THIN_THREADS").ok().as_deref(),
+            std::env::var("LARP_THIN_CORES").ok().as_deref(),
+            std::thread::available_parallelism().map_or(8, |n| n.get()),
+            crate::host::frame_threads_bound(),
+        )
+    })
+}
+
+fn threads() -> usize {
+    placed().0 + spill_count()
+}
+
+/// Spill translators: extra threads on the efficiency cores that help only
+/// while recordings queue up behind the fast translators (a burst of draws:
+/// one run's hitches had the title waiting ~31 ms for its lists). They never
+/// take a list the title is waiting for, so a slow core cannot hold one up
+/// it did not already hold. `LARP_THIN_SPILL` (a count, `0` off); by default
+/// 2 when the fast translators are bound and there are efficiency cores.
+fn spill_count() -> usize {
+    static SPILL_N: OnceLock<usize> = OnceLock::new();
+    *SPILL_N.get_or_init(|| {
+        spill_for(
+            std::env::var("LARP_THIN_SPILL").ok().as_deref(),
+            placed().1,
+            crate::host::background_cores(),
+        )
+    })
+}
+
+/// [`spill_count`] from the variable, whether the fast translators are bound,
+/// and the efficiency cores background work may use.
+fn spill_for(asked: Option<&str>, bound: bool, ecores: usize) -> usize {
+    if let Some(n) = asked.and_then(|v| v.trim().parse::<usize>().ok()) {
+        return n.min(8);
+    }
+    if bound && ecores >= 2 { 2.min(ecores / 2).max(1) } else { 0 }
+}
+
+/// A spill translator's pick: the first queued recording the title is not
+/// waiting for, only while at least [`SPILL_BACKLOG`] are queued.
+fn spill_take(ready: &mut VecDeque<Arc<Recording>>) -> Option<Arc<Recording>> {
+    if ready.len() < SPILL_BACKLOG {
+        return None;
+    }
+    let at = ready.iter().position(|r| !r.required.load(Acquire))?;
+    ready.remove(at)
+}
+
+/// Spill translator `index`: bound to the efficiency cores, it waits for a
+/// backlog and translates a recording to its end without handing it on
+/// (`run_slice(false)`: no swap for a required one, which the fast
+/// translators take).
+fn spill_worker(index: usize) {
+    TRANSLATOR.set(true);
+    SHARD.set(index.min(MOST_THREADS - 1));
+    crate::host::background_thread(true);
+    loop {
+        let recording = {
+            let mut ready = held(&READY);
+            loop {
+                if let Some(r) = spill_take(&mut ready) {
+                    break r;
+                }
+                ready = SPILL.wait(ready).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        SPILLED.fetch_add(1, Relaxed);
+        let _ = recording.run_slice(false);
+    }
+}
+
+/// Recordings the spill translators took, since the last report.
+pub(crate) static SPILLED: AtomicU64 = AtomicU64::new(0);
+
 fn start() {
-    let n = threads();
+    let (n, fast_cores) = placed();
     let boost_prio = !matches!(
         std::env::var("LARP_THIN_PRIORITY").ok().as_deref().map(str::trim),
         Some("0" | "normal" | "off" | "NORMAL" | "OFF")
-    );
-    let fast_cores = matches!(
-        std::env::var("LARP_THIN_CORES").ok().as_deref().map(str::trim),
-        Some("1" | "fast" | "pcores" | "FAST" | "PCORES")
     );
     for i in 0..n {
         let worker = move || {
@@ -971,6 +1072,15 @@ fn start() {
             tracing::warn!(error = %e, "deferred lists: a thread less to translate them");
         }
     }
+    let spill = spill_count();
+    for k in 0..spill {
+        let index = n + k;
+        let thread = crate::pipeline::worker_builder().name(format!("larp-list-spill-{k}"));
+        if let Err(e) = thread.spawn(move || spill_worker(index)) {
+            tracing::warn!(error = %e, "deferred lists: a spill thread less");
+        }
+    }
+    tracing::info!(spill, "deferred lists: spill translators on the efficiency cores for bursts (LARP_THIN_SPILL)");
     tracing::info!(
         threads = n,
         largest_first = largest_first(),
@@ -1027,14 +1137,12 @@ pub(crate) fn submitted_as(this: This) -> This {
     }
 }
 
+/// `LARP_THIN_LARGEST_FIRST` (on by default; `0` or `off` disables): a
+/// submission claims its largest pending recording first. A 1440p city run:
+/// long frames that waited for lists from 19 of 23 to 6 of 19.
 fn largest_first() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        matches!(
-            std::env::var("LARP_THIN_LARGEST_FIRST").ok().as_deref().map(str::trim),
-            Some("1" | "on" | "true")
-        )
-    })
+    *ENABLED.get_or_init(|| crate::perf_flags::default_on("LARP_THIN_LARGEST_FIRST"))
 }
 
 // Adapted from Tequila v0.2.0. Only reorder translation work, never the
@@ -1254,22 +1362,39 @@ thread_local! {
 }
 
 /// A rewrite of a global table under way on this thread (not `Send`: the locks
-/// it takes are the thread's).
-pub(crate) struct Rewriting(std::marker::PhantomData<*const ()>);
+/// it takes are the thread's), and when it began.
+pub(crate) struct Rewriting(std::marker::PhantomData<*const ()>, std::time::Instant);
 
 impl Rewriting {
     fn begin() -> Self {
         REWRITING.set(true);
-        Rewriting(std::marker::PhantomData)
+        Rewriting(std::marker::PhantomData, std::time::Instant::now())
     }
 }
 
 impl Drop for Rewriting {
     fn drop(&mut self) {
+        // Held only if a table was written (its locks taken).
+        if LOCKED.get() != 0 {
+            let us = self.1.elapsed().as_micros() as u64;
+            TABLE_LOCKS[2].fetch_add(1, Relaxed);
+            TABLE_LOCKS[3].fetch_add(us, Relaxed);
+            TABLE_LOCKS[4].fetch_max(us, Relaxed);
+        }
         REWRITING.set(false);
         LOCKED.set(0);
         HELD.with_borrow_mut(Vec::clear);
     }
+}
+
+/// The global tables' locks since the last report ([`table_locks_taken`]):
+/// reads that had to wait for a rewrite and their microseconds, rewrites
+/// that held tables, their microseconds and the longest.
+static TABLE_LOCKS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// [`TABLE_LOCKS`], taken.
+pub(crate) fn table_locks_taken() -> [u64; 5] {
+    std::array::from_fn(|i| TABLE_LOCKS[i].swap(0, Relaxed))
 }
 
 /// Whether this thread is rewriting a global table.
@@ -1306,7 +1431,18 @@ pub(crate) fn reading(i: u32) -> Option<std::sync::RwLockReadGuard<'static, ()>>
         return None;
     }
     let lane = SHARD.get().min(lanes() - 1);
-    Some(LOCKS[i as usize % TABLES][lane].0.read().unwrap_or_else(|e| e.into_inner()))
+    let lock = &LOCKS[i as usize % TABLES][lane].0;
+    // Uncontended (no rewrite of this table): no clock read.
+    match lock.try_read() {
+        Ok(guard) => return Some(guard),
+        Err(std::sync::TryLockError::Poisoned(e)) => return Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => {}
+    }
+    let waited = std::time::Instant::now();
+    let guard = lock.read().unwrap_or_else(|e| e.into_inner());
+    TABLE_LOCKS[0].fetch_add(1, Relaxed);
+    TABLE_LOCKS[1].fetch_add(waited.elapsed().as_micros() as u64, Relaxed);
+    Some(guard)
 }
 
 // ---------------------------------------------------------------------------
@@ -1380,6 +1516,14 @@ macro_rules! plain {
             }
             true
         }
+
+        /// The name of plain call `op`, if it is one (slow-call reports).
+        fn plain_name(op: u64) -> Option<&'static str> {
+            match op {
+                $(n if n == Plain::$op as u64 => Some(stringify!($op)),)*
+                _ => None,
+            }
+        }
     };
 }
 
@@ -1416,6 +1560,18 @@ plain! {
     SYNC_WAIT sync_wait = super::sync_wait, (flags: u32, control: u32, address: u64, size: u64);
 }
 
+/// `LARP_MERGE_SYNCS` (on by default; `0` or `off` disables): a title wait
+/// for earlier work recorded right behind another one, with no call between
+/// but cache syncs, is left out ([`translate`]). Both are the same full
+/// global barrier; the second orders nothing the first did not.
+fn merge_syncs() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::perf_flags::default_on("LARP_MERGE_SYNCS"))
+}
+
+/// Full barriers left out by [`merge_syncs`], since the last report.
+pub(crate) static MERGED_SYNCS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 const fn after(n: u64) -> u64 {
     Plain::END as u64 + n
 }
@@ -1438,6 +1594,29 @@ const CLEAR_DSV: u64 = after(15);
 const COPY_TEXTURE: u64 = after(16);
 const TABLE: u64 = after(17);
 const ROOT_VIEW: u64 = after(18);
+
+/// The name of call `op` of a stream, for slow-call reports.
+fn op_name(op: u64) -> &'static str {
+    const NAMED: [&str; 19] = [
+        "RESET", "CLOSE", "UPLOAD", "BARRIER", "BARRIER_GROUPS", "VIEWPORTS", "SCISSORS", "BLEND_FACTOR",
+        "HEAPS", "COMPUTE_CONSTANTS", "GRAPHICS_CONSTANTS", "INDEX_BUFFER", "VERTEX_BUFFERS", "TARGETS",
+        "CLEAR_RTV", "CLEAR_DSV", "COPY_TEXTURE", "TABLE", "ROOT_VIEW",
+    ];
+    plain_name(op)
+        .or_else(|| op.checked_sub(after(0)).and_then(|i| NAMED.get(i as usize).copied()))
+        .unwrap_or("other")
+}
+
+/// A single translated call this long or longer is reported while list
+/// tracing is on (`LARP_THIN_TRACE_MS`): what holds a chunk for tens of ms.
+const SLOW_CALL_US: u128 = 5_000;
+
+fn note_call(op: u64, took: std::time::Duration) {
+    let us = took.as_micros();
+    if us >= SLOW_CALL_US {
+        tracing::info!(call = op_name(op), ms = format_args!("{:.1}", us as f64 / 1e3), "deferred lists: one translated call took long");
+    }
+}
 // after(19) .. after(21): UAV clears and discards, recorded where the list has them (not in this line:
 // its list table leaves those methods unimplemented, so they are not written down).
 
@@ -1826,10 +2005,35 @@ fn commands(mut stream: &[u64]) -> impl Iterator<Item = (u64, &[u64])> {
 fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) {
     let (mut calls, mut closed) = (0, false);
     let mut skip = abandoned.load(Acquire);
+    let merge = merge_syncs();
+    // The last call made was a wait for earlier work (a full global
+    // barrier), with only cache syncs (which record nothing) since.
+    let mut after_sync = false;
+    // With list tracing on: each call timed to the next one's start.
+    let timing = trace_us() != 0;
+    let mut current: Option<(u64, std::time::Instant)> = None;
     for (op, w) in commands(stream) {
+        if timing {
+            let now = std::time::Instant::now();
+            if let Some((previous, began)) = current.replace((op, now)) {
+                note_call(previous, now.saturating_duration_since(began));
+            }
+        }
         calls += 1;
         if calls % 64 == 0 {
             skip = abandoned.load(Acquire);
+        }
+        if merge && !skip && op == Plain::SYNC_WAIT as u64 {
+            if after_sync {
+                // A full barrier right behind a full barrier waits for
+                // nothing more: only counted, as the title's call is.
+                super::sync_repeat(list);
+                MERGED_SYNCS.fetch_add(1, Relaxed);
+                continue;
+            }
+            after_sync = true;
+        } else if op != Plain::SYNC_CACHE as u64 {
+            after_sync = false;
         }
         if op == UPLOAD {
             // SAFETY: made by `allocate_upload`, named once.
@@ -1945,6 +2149,9 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
             _ => {}
         }
     }
+    if let Some((last, began)) = current {
+        note_call(last, began.elapsed());
+    }
     (calls, closed)
 }
 
@@ -2026,6 +2233,55 @@ const MINE: [(usize, *const ()); 56] = [
     (73, super::ignored_state as *const ()),
     (124, super::ignored_state as *const ()),
 ];
+
+#[cfg(test)]
+mod spill_tests {
+    use super::spill_for;
+
+    #[test]
+    fn two_spill_threads_only_when_bound_with_efficiency_cores() {
+        assert_eq!(spill_for(None, true, 4), 2);
+        assert_eq!(spill_for(None, true, 2), 1);
+        assert_eq!(spill_for(None, false, 4), 0);
+        assert_eq!(spill_for(None, true, 0), 0);
+    }
+
+    #[test]
+    fn the_variable_wins() {
+        assert_eq!(spill_for(Some("0"), true, 4), 0);
+        assert_eq!(spill_for(Some(" 3 "), false, 0), 3);
+        assert_eq!(spill_for(Some("99"), true, 4), 8);
+        assert_eq!(spill_for(Some("junk"), true, 4), 2);
+    }
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::placement;
+
+    #[test]
+    fn unbound_title_keeps_half_of_all_cores_unpinned() {
+        assert_eq!(placement(None, None, 12, 0), (6, false));
+        assert_eq!(placement(None, None, 32, 0), (8, false));
+    }
+
+    #[test]
+    fn title_on_fast_cores_pins_translators_there_sized_by_them() {
+        // i5-13400F: 16 logical, the title bound to the 12 P-core threads.
+        assert_eq!(placement(None, None, 16, 12), (6, true));
+        // Bound to every core: nothing to steer away from.
+        assert_eq!(placement(None, None, 12, 12), (6, false));
+    }
+
+    #[test]
+    fn explicit_switches_win() {
+        assert_eq!(placement(None, Some("0"), 16, 12), (8, false));
+        assert_eq!(placement(None, Some("all"), 16, 12), (8, false));
+        assert_eq!(placement(None, Some("fast"), 12, 0), (6, true));
+        assert_eq!(placement(Some("3"), None, 16, 12), (3, true));
+        assert_eq!(placement(Some("99"), Some("off"), 16, 12), (super::MOST_THREADS, false));
+    }
+}
 
 #[cfg(test)]
 mod scheduler_tests {
@@ -2609,5 +2865,18 @@ mod upload_tests {
         // Leaving/dropping the recording must release the pinned ref and free `Dummy`.
         list.thin.leave();
         assert!(dropped.load(Ordering::SeqCst), "pinned COM object must be released when recording ends");
+    }
+}
+
+#[cfg(test)]
+mod op_name_tests {
+    use super::{CLOSE, Plain, ROOT_VIEW, op_name};
+
+    #[test]
+    fn names_plain_and_stream_calls() {
+        assert_eq!(op_name(Plain::TOPOLOGY as u64), "TOPOLOGY");
+        assert_eq!(op_name(CLOSE), "CLOSE");
+        assert_eq!(op_name(ROOT_VIEW), "ROOT_VIEW");
+        assert_eq!(op_name(u64::MAX), "other");
     }
 }

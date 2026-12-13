@@ -575,7 +575,6 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
         buffer(info.ScratchDataSizeInBytes.max(256), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch")?;
     crate::host::name(&structure, || "host ray tracing: the empty top level".into());
     let list = host.new_list().ok()?;
-    let l4 = list.list.cast::<ID3D12GraphicsCommandList4>().ok()?;
     // SAFETY: an open list of ours and live buffers.
     unsafe {
         let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
@@ -584,7 +583,7 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
             SourceAccelerationStructureData: 0,
             ScratchAccelerationStructureData: scratch.GetGPUVirtualAddress(),
         };
-        l4.BuildRaytracingAccelerationStructure(&desc, None);
+        list.list7.BuildRaytracingAccelerationStructure(&desc, None);
     }
     list.note_gpu_work();
     list.keep(&scratch);
@@ -2627,10 +2626,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         }
         let (from_resource, from_span) = (from.resource.clone(), from.span.clone());
         let (from_range, ranges) = (from.range.clone(), from.ranges.clone());
-        let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else {
-            gone(m, dest);
-            return;
-        };
+        let l4: &ID3D12GraphicsCommandList4 = &l.list7;
         // Sizing and recording take separate map locks. Never use a replacement
         // source with a destination sized for the previous structure.
         if from.gpu != source_gpu
@@ -3007,31 +3003,79 @@ fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
 /// inflates their size by ~1.47x on NVIDIA, causing BLAS copies into the title's fixed
 /// pool slots to be refused and leaving holes in RT shadows (issue #66). Set
 /// `LARP_RT_FAST_TRACE=all` to opt back into BLAS promotion or `0`/`off` to disable.
+/// `LARP_RT_FAST_TRACE=safe` also promotes the BLASes the title never compacts nor
+/// updates (no `ALLOW_COMPACTION`, no `ALLOW_UPDATE`): they stay in the buffer the title
+/// sized by this same answer ([`prebuild`]), so none is copied into a pool slot it outgrew.
 fn fast_trace_flags(top: bool, flags: u32) -> u32 {
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Mode {
-        Off,
-        TlasOnly,
-        All,
-    }
-    static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
-    let mode = *MODE.get_or_init(|| match std::env::var("LARP_RT_FAST_TRACE").ok().as_deref().map(str::trim) {
-        Some("0" | "off") => Mode::Off,
-        Some("all" | "blas") => Mode::All,
-        _ => Mode::TlasOnly,
+    static MODE: std::sync::OnceLock<FastTrace> = std::sync::OnceLock::new();
+    let mode = *MODE.get_or_init(|| {
+        let mode = fast_trace_mode(std::env::var("LARP_RT_FAST_TRACE").ok().as_deref());
+        tracing::info!(?mode, "ray tracing: structures built to trace fast (LARP_RT_FAST_TRACE)");
+        mode
     });
-    let allow_update = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
-    let promote = match mode {
-        Mode::Off => false,
-        Mode::TlasOnly => top,
-        Mode::All => top || flags & allow_update == 0,
-    };
-    if promote {
+    if promotes(mode, top, flags) {
         let fast_build = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
         let fast_trace = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
         (flags & !fast_build) | fast_trace
     } else {
         flags
+    }
+}
+
+/// Which structures [`fast_trace_flags`] builds to trace fast.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FastTrace {
+    Off,
+    TlasOnly,
+    /// The top level, and bottom levels neither compacted nor updated.
+    Safe,
+    All,
+}
+
+/// `LARP_RT_FAST_TRACE`'s mode (unset or unknown: the top level only).
+fn fast_trace_mode(value: Option<&str>) -> FastTrace {
+    match value.map(str::trim) {
+        Some("0" | "off") => FastTrace::Off,
+        Some("safe") => FastTrace::Safe,
+        Some("all" | "blas") => FastTrace::All,
+        _ => FastTrace::TlasOnly,
+    }
+}
+
+/// Whether a structure of `flags` (a top level: `top`) is built to trace fast in `mode`.
+fn promotes(mode: FastTrace, top: bool, flags: u32) -> bool {
+    let allow_update = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
+    match mode {
+        FastTrace::Off => false,
+        FastTrace::TlasOnly => top,
+        FastTrace::Safe => top || flags & (allow_update | ALLOW_COMPACTION) == 0,
+        FastTrace::All => top || flags & allow_update == 0,
+    }
+}
+
+#[cfg(test)]
+mod fast_trace_tests {
+    use super::{ALLOW_COMPACTION, FastTrace, fast_trace_mode, promotes};
+    use windows::Win32::Graphics::Direct3D12::D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE;
+    const UPDATE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
+
+    #[test]
+    fn modes_parse_with_top_level_only_as_default() {
+        assert_eq!(fast_trace_mode(None), FastTrace::TlasOnly);
+        assert_eq!(fast_trace_mode(Some(" safe ")), FastTrace::Safe);
+        assert_eq!(fast_trace_mode(Some("blas")), FastTrace::All);
+        assert_eq!(fast_trace_mode(Some("off")), FastTrace::Off);
+    }
+
+    #[test]
+    fn safe_leaves_compacted_and_updated_bottom_levels_alone() {
+        assert!(promotes(FastTrace::Safe, true, UPDATE | ALLOW_COMPACTION));
+        assert!(promotes(FastTrace::Safe, false, 0));
+        assert!(!promotes(FastTrace::Safe, false, ALLOW_COMPACTION));
+        assert!(!promotes(FastTrace::Safe, false, UPDATE));
+        // `all` promotes the compacted ones too (#66's holes).
+        assert!(promotes(FastTrace::All, false, ALLOW_COMPACTION));
+        assert!(!promotes(FastTrace::TlasOnly, false, 0));
     }
 }
 
@@ -3491,7 +3535,7 @@ mod indexed_table_tests {
 /// [`record`] on the host list `l`; whether a pass of ours ran.
 fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool) -> bool {
     let _zone = larp_tracy::zone!("ray tracing: host structure builds recorded");
-    let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else { return false };
+    let l4: &ID3D12GraphicsCommandList4 = &l.list7;
     place_transforms(l, &mut jobs);
     if jobs.is_empty() {
         return false;
@@ -3963,21 +4007,18 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     };
     // SAFETY: a live buffer.
     let base = scratch.as_ref().map_or(0, |s| unsafe { s.GetGPUVirtualAddress() });
-    // If a preparation pass started this batch, it already ordered prior
-    // title work. The output transitions above order the decoded build inputs.
-    let mut before = Vec::new();
-    if !passes {
-        // Scoped to the destination resources the builds write (and to the
-        // layer's scratch, when it is ours); global only if none is known.
-        before.extend(uav_barriers_or_global(build_resources.iter().chain(scratch.iter())));
-    }
-    if let Some(p) = &post {
-        before.push(transition(&p.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
-    }
+    // The destinations and our scratch stay live and unchanged for the whole
+    // batch. Reuse their barriers at every split and after the last build.
+    let mut barriers = uav_barriers_or_global(build_resources.iter().chain(scratch.iter()));
+    let scoped_len = barriers.len();
+    let before = before_builds(&mut barriers, passes, post.as_ref().map(|p| {
+        transition(&p.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+    }));
     if !before.is_empty() {
         // SAFETY: an open list; the post-build buffer starts in common.
-        unsafe { l4.ResourceBarrier(&before) };
+        unsafe { l4.ResourceBarrier(before) };
     }
+    barriers.truncate(scoped_len);
     l.note_rt_write();
     l.used_pipeline_static("[layer: host ray-tracing builds]");
     // The copies of the positions, from what the builds read.
@@ -3994,6 +4035,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         // Whether any build's scratch is the title's (its resource is not
         // known here, so an inter-build barrier then stays global).
         let title_scratch = build_memory.iter().any(|(at, ..)| at.is_ok());
+        let global = uav_barrier();
+        let between = between_builds(&barriers, &global, title_scratch);
         let mut batch = (descs.len() > 1).then(BuildBatch::default);
         for ((desc, k, slot), (at, scratch_size, result_size)) in descs.iter_mut().zip(build_memory) {
             desc.ScratchAccelerationStructureData = match at {
@@ -4009,7 +4052,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     scratch_size,
                 )
             }) {
-                l4.ResourceBarrier(&build_barriers(&build_resources, scratch.as_ref(), title_scratch));
+                l4.ResourceBarrier(between);
             }
             let info = slot.map(|s| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
                 DestBuffer: post_gpu + 8 * u64::from(s),
@@ -4019,11 +4062,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         }
         // Scoped to the built structures (and the layer's scratch, when ours):
         // their writes are what later ray tracing and copies read.
-        let mut after = uav_barriers_or_global(build_resources.iter().chain(scratch.iter()));
         if let Some(p) = &post {
-            after.push(transition(&p.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE));
+            barriers.push(transition(&p.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE));
         }
-        l4.ResourceBarrier(&after);
+        l4.ResourceBarrier(&barriers);
     }
     for (dest, resource, gpu, span, holds) in &tops {
         shown_built(l, *dest, resource, *gpu, span, holds);
@@ -4104,7 +4146,7 @@ impl BuildBatch {
 
 #[cfg(test)]
 mod uav_barrier_tests {
-    use super::{build_barriers, scoped_uav_barriers, uav_barrier, uav_barriers_or_global};
+    use super::{before_builds, between_builds, scoped_uav_barriers, uav_barrier, uav_barriers_or_global};
     use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_TYPE_UAV, ID3D12Resource};
 
     /// Whether `barrier` is the global UAV barrier (`pResource` null).
@@ -4124,13 +4166,31 @@ mod uav_barrier_tests {
         let global = uav_barrier();
         assert_eq!(global.Type, D3D12_RESOURCE_BARRIER_TYPE_UAV);
         assert!(is_global(&global));
-        // A build on the title's scratch (resource unknown) stays global too.
-        let titled = build_barriers(&[], None, true);
+        let scoped = [uav_barrier(), uav_barrier()];
+        let titled = between_builds(&scoped, &global, true);
         assert_eq!(titled.len(), 1);
         assert!(is_global(&titled[0]));
-        let no_scratch = build_barriers(&[], None, false);
-        assert_eq!(no_scratch.len(), 1);
-        assert!(is_global(&no_scratch[0]));
+        assert!(std::ptr::eq(titled.as_ptr(), &global));
+        assert!(std::ptr::eq(between_builds(&scoped, &global, false), &scoped[..]));
+    }
+
+    #[test]
+    fn preparation_skips_only_the_initial_uavs_and_never_replays_the_transition() {
+        for prepared in [false, true] {
+            for post in [false, true] {
+                let mut barriers = vec![uav_barrier(), uav_barrier()];
+                let scoped_len = barriers.len();
+                let before = before_builds(&mut barriers, prepared, post.then(D3D12_RESOURCE_BARRIER::default));
+                let uavs = if prepared { 0 } else { 2 };
+                assert_eq!(before.len(), uavs + usize::from(post));
+                if post {
+                    assert_ne!(before.last().unwrap().Type, D3D12_RESOURCE_BARRIER_TYPE_UAV);
+                }
+                barriers.truncate(scoped_len);
+                assert_eq!(barriers.len(), 2);
+                assert!(barriers.iter().all(|b| b.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV));
+            }
+        }
     }
 }
 
@@ -4517,19 +4577,28 @@ fn uav_barriers_or_global<'a>(resources: impl IntoIterator<Item = &'a ID3D12Reso
     if barriers.is_empty() { vec![uav_barrier()] } else { barriers }
 }
 
-/// The UAV barriers that must precede a build whose batch cannot overlap
-/// the builds before it: scoped to every build destination (and the
-/// layer's scratch) when those resources are all known; global when a
-/// build uses the title's scratch, whose resource is not known here.
-fn build_barriers(
-    resources: &[ID3D12Resource],
-    scratch: Option<&ID3D12Resource>,
-    title_scratch: bool,
-) -> Vec<D3D12_RESOURCE_BARRIER> {
-    if title_scratch {
-        return vec![uav_barrier()];
+/// A preparation pass already ordered prior work. In that case only the
+/// optional post-build buffer transition belongs in the first call.
+fn before_builds(
+    barriers: &mut Vec<D3D12_RESOURCE_BARRIER>,
+    prepared: bool,
+    post: Option<D3D12_RESOURCE_BARRIER>,
+) -> &[D3D12_RESOURCE_BARRIER] {
+    let start = if prepared { barriers.len() } else { 0 };
+    if let Some(transition) = post {
+        barriers.push(transition);
     }
-    uav_barriers_or_global(resources.iter().chain(scratch))
+    &barriers[start..]
+}
+
+/// The title's scratch has no known resource, so a split involving it
+/// still needs a global barrier even when the destinations are known.
+fn between_builds<'a>(
+    scoped: &'a [D3D12_RESOURCE_BARRIER],
+    global: &'a D3D12_RESOURCE_BARRIER,
+    title_scratch: bool,
+) -> &'a [D3D12_RESOURCE_BARRIER] {
+    if title_scratch { std::slice::from_ref(global) } else { scoped }
 }
 
 /// Adds `resource` to the distinct build destinations `resources`.
@@ -4643,7 +4712,7 @@ fn pass(device: &ID3D12Device, what: &str, source: &str, shape: &RootShape) -> O
             None,
             s!("main"),
             s!("cs_5_1"),
-            0,
+            crate::host::FXC_FLAGS,
             0,
             &mut code,
             Some(&mut errors),
@@ -6032,7 +6101,7 @@ mod meshlet_bounds_tests {
                     None,
                     s!("main"),
                     s!("cs_5_1"),
-                    0,
+                    crate::host::FXC_FLAGS,
                     0,
                     &mut code,
                     Some(&mut errors),
@@ -6388,7 +6457,7 @@ mod triangles_shader_tests {
                 None,
                 s!("main"),
                 s!("cs_5_1"),
-                0,
+                crate::host::FXC_FLAGS,
                 0,
                 &mut code,
                 Some(&mut errors),

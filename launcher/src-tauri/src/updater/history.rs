@@ -291,11 +291,11 @@ mod tests {
         let tag = "v0.5.0";
         assert!(info(mirror, fixture(mirror, tag), Some(tag)).is_ok());
         assert!(info(mirror, fixture(mirror, tag), Some("v0.5.1")).is_err());
+        // The fork's two tries share its release page: an asset served from
+        // anywhere else (the upstream mirror's official builds) is refused.
         let mut bad = fixture(mirror, tag);
-        bad.assets[1].browser_download_url = fixture(Source::GitHub, tag)
-            .assets
-            .remove(1)
-            .browser_download_url;
+        bad.assets[1].browser_download_url =
+            format!("https://git.gtahub.st/skuza/vodka/releases/download/{tag}/{CHECKSUMS_NAME}");
         assert!(info(mirror, bad, Some(tag)).is_err());
         let mut dup = fixture(mirror, tag);
         dup.assets.push(fixture(mirror, tag).assets.remove(0));
@@ -324,7 +324,7 @@ mod tests {
         for nullable in [false, true] {
             let mut json = serde_json::json!({
                 "tag_name":"v0.5.0", "draft":false, "prerelease":false,
-                "html_url":"https://github.com/skuza-oss/vodka/releases/tag/v0.5.0"
+                "html_url": format!("{}/tag/v0.5.0", Source::GitHub.page())
             });
             if nullable {
                 json["name"] = serde_json::Value::Null;

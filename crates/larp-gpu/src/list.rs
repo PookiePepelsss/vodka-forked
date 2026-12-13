@@ -1720,11 +1720,8 @@ extern "system" fn resolve(
         )
     {
         use windows::Win32::Foundation::RECT;
-        use windows::Win32::Graphics::Direct3D12::{
-            D3D12_RESOLVE_MODE_AVERAGE, ID3D12GraphicsCommandList1,
-        };
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOLVE_MODE_AVERAGE;
         use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
-        use windows::core::Interface;
         const RESOLVE_DEST: u32 = 0x1000;
         const RESOLVE_SOURCE: u32 = 0x2000;
         if unlike(dst, src) {
@@ -1744,7 +1741,7 @@ extern "system" fn resolve(
             if (a.Width, a.Height) == (b.Width, b.Height) {
                 list.list
                     .ResolveSubresource(to, dst_sub, from, src_sub, format);
-            } else if let Ok(list1) = list.list.cast::<ID3D12GraphicsCommandList1>() {
+            } else {
                 // The console clips a larger source to the destination.
                 let rect = RECT {
                     left: 0,
@@ -1752,7 +1749,7 @@ extern "system" fn resolve(
                     right: a.Width.min(b.Width) as i32,
                     bottom: a.Height.min(b.Height) as i32,
                 };
-                list1.ResolveSubresourceRegion(
+                list.list7.ResolveSubresourceRegion(
                     to,
                     dst_sub,
                     0,
@@ -2132,6 +2129,16 @@ extern "system" fn sync_wait(this: This, flags: u32, control: u32, _address: u64
         crate::barriers::title_ordered_indirect(list);
     }
     let _ = (this, flags, control);
+}
+
+/// A wait for earlier work right behind another ([`crate::list::thin`]'s
+/// merge): counted on the title's list, as [`sync_wait`] does, and nothing
+/// recorded.
+pub(crate) fn sync_repeat(this: This) {
+    if !this.is_null() {
+        // SAFETY: a list of ours.
+        unsafe { &*this.cast::<List>() }.syncs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// Reset with console flags `(allocator, pipeline, flags)`; the flags only
@@ -2939,6 +2946,23 @@ static THIN_FUNCTIONS: Table<160> = Table(thin::table(false));
 static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 
 mod thin;
+
+/// Full barriers the deferred lists left out as repeats since the last
+/// call (`LARP_MERGE_SYNCS`), taken.
+pub(crate) fn merged_syncs_taken() -> u64 {
+    thin::MERGED_SYNCS.swap(0, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The global tables' lock waits and rewrites since the last call, taken
+/// (`thin::table_locks_taken`).
+pub(crate) fn table_locks_taken() -> [u64; 5] {
+    thin::table_locks_taken()
+}
+
+/// Recordings the spill translators took since the last call, taken.
+pub(crate) fn spilled_taken() -> u64 {
+    thin::SPILLED.swap(0, std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Whether list calls are written down and translated by threads of ours
 /// (`LARP_DEFER_LISTS=1`/`auto`).

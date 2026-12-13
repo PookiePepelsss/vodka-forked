@@ -9,14 +9,39 @@ const LOOKS: u32 = 5;
 const PIECE: usize = 64 << 20;
 const PAGE: usize = 4096;
 
+/// Installed RAM from which an unset `LARP_DRIVER_CACHE_TRIM` leaves the
+/// driver's cache views alone: trimmed pages fault back in when the driver
+/// loads a pipeline from them later (in-world hitches), and with this much
+/// RAM the ~3 GB they hold costs nothing.
+const TRIM_BELOW_RAM: u64 = 24 << 30;
+
 /// Seconds between looks and whether views are taken out; `None` off.
 fn switch() -> Option<(u64, bool)> {
-    let v = std::env::var("LARP_DRIVER_CACHE_TRIM").unwrap_or_else(|_| "1".to_owned());
+    parse_switch(std::env::var("LARP_DRIVER_CACHE_TRIM").ok().as_deref(), total_physical_ram())
+}
+
+/// [`switch`] from the variable's value and the installed RAM (`None`:
+/// unknown, trimmed as before).
+fn parse_switch(value: Option<&str>, total_ram: Option<u64>) -> Option<(u64, bool)> {
+    let Some(v) = value else {
+        return total_ram.is_none_or(|ram| ram < TRIM_BELOW_RAM).then_some((60, true));
+    };
     match v.trim() {
         "report" => Some((60, false)),
         "1" => Some((60, true)),
         s => s.parse::<u64>().ok().filter(|&n| n >= 2).map(|n| (n, true)),
     }
+}
+
+/// Installed physical RAM in bytes (`GlobalMemoryStatusEx`).
+fn total_physical_ram() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: plain data the call fills in.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: a sized structure.
+    let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
+    ok.then_some(m.ullTotalPhys)
 }
 
 /// Whether a mapped file is the driver's shader cache, by its path as the
@@ -408,6 +433,23 @@ fn take_out(view: &CacheView) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unset_switch_trims_only_on_smaller_ram() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(parse_switch(None, Some(16 * GIB)), Some((60, true)));
+        assert_eq!(parse_switch(None, Some(32 * GIB)), None);
+        assert_eq!(parse_switch(None, None), Some((60, true)));
+    }
+
+    #[test]
+    fn explicit_switch_wins_over_ram() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(parse_switch(Some("1"), Some(64 * GIB)), Some((60, true)));
+        assert_eq!(parse_switch(Some("report"), Some(64 * GIB)), Some((60, false)));
+        assert_eq!(parse_switch(Some("0"), Some(8 * GIB)), None);
+        assert_eq!(parse_switch(Some(" 30 "), None), Some((30, true)));
+    }
 
     #[test]
     fn skips_a_partly_committed_reservation_without_crossing_its_end() {

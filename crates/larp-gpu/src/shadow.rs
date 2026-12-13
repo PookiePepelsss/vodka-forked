@@ -273,6 +273,35 @@ const CARD_LEAST: u64 = 1 << 20;
 /// The most bytes of copies in the card's memory (their "before" twins not
 /// counted: a copy shaders write takes its size twice).
 const CARD_MOST: u64 = 1024 << 20;
+/// The ceiling of [`card_most`] on large cards.
+const CARD_MOST_LARGE: u64 = 3 << 30;
+
+/// The most bytes of copies in the card's memory for a card whose budget is
+/// `budget` bytes: [`CARD_MOST`] (sized for 8 GB cards) up to a 10 GB
+/// budget, then a quarter of the budget up to [`CARD_MOST_LARGE`]. Copies
+/// left out live in system memory, where shaders read them across the bus.
+/// `crate::cardmem::may_place` still holds every placement to the budget.
+fn card_most_for(budget: Option<u64>) -> u64 {
+    match budget {
+        Some(b) if b >= 10 << 30 => (b / 4).clamp(CARD_MOST, CARD_MOST_LARGE),
+        _ => CARD_MOST,
+    }
+}
+
+/// [`card_most_for`] the system's budget, decided at the first placement
+/// (`LARP_CARD_COPIES_MB` overrides, in MiB, up to [`CARD_MOST_LARGE`]).
+fn card_most() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        let most = std::env::var("LARP_CARD_COPIES_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|mb| (mb << 20).min(CARD_MOST_LARGE))
+            .unwrap_or_else(|| card_most_for(crate::cardmem::fresh_figures().map(|f| f.system)));
+        tracing::info!(mb = most >> 20, "card copies: most bytes in the card's memory (LARP_CARD_COPIES_MB)");
+        most
+    })
+}
 
 /// Bytes alive of copies' card sides, and of their "before" twins.
 static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -321,7 +350,7 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
 fn card_for(size: u64, spilled: &mut bool) -> Option<ID3D12Resource> {
-    let (least, most) = (CARD_LEAST, CARD_MOST);
+    let (least, most) = (CARD_LEAST, card_most());
     if size < least || size >= 1 << 30 {
         return None;
     }
@@ -1836,26 +1865,74 @@ pub(crate) fn merged_stats() -> [u64; 3] {
 /// The runs of bytes where `now` differs from `was` (of one length), as
 /// (offset, bytes) in order: every differing byte is in a run and no equal
 /// byte is.
+///
+/// Sixteen bytes at a time: a byte compare and its mask (SSE2, every x86_64)
+/// give the differing bytes of a block as bits, and the run edges are the
+/// mask's bit flips (trailing zero counts), so a stretch of floats whose
+/// high bytes stay costs a few instructions per 16 bytes, not a branch per
+/// byte.
 fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
     let n = now.len().min(was.len());
     let mut runs = Vec::new();
+    // Where the open run began (`None`: in equal bytes).
+    let mut open: Option<usize> = None;
     let mut i = 0;
+    #[cfg(target_arch = "x86_64")]
+    while i + 16 <= n {
+        use std::arch::x86_64::{__m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8};
+        // SAFETY: SSE2 is part of x86_64; both 16-byte loads are in bounds
+        // (`i + 16 <= n`) and unaligned loads are allowed.
+        let equal = unsafe {
+            let a = _mm_loadu_si128(now.as_ptr().add(i).cast::<__m128i>());
+            let b = _mm_loadu_si128(was.as_ptr().add(i).cast::<__m128i>());
+            _mm_movemask_epi8(_mm_cmpeq_epi8(a, b)) as u32
+        };
+        // Bit k set: byte i + k differs.
+        let mut differs = !equal & 0xffff;
+        // Bits at or above `from` still to walk.
+        let mut from = 0u32;
+        loop {
+            match open {
+                None => {
+                    let left = differs & (u32::MAX << from);
+                    if left == 0 {
+                        break;
+                    }
+                    let at = left.trailing_zeros();
+                    open = Some(i + at as usize);
+                    from = at;
+                }
+                Some(first) => {
+                    let ends = !differs & 0xffff & (u32::MAX << from);
+                    if ends == 0 {
+                        break;
+                    }
+                    let at = ends.trailing_zeros();
+                    runs.push((first, i + at as usize - first));
+                    open = None;
+                    from = at;
+                    differs &= u32::MAX << at;
+                }
+            }
+            if from >= 16 {
+                break;
+            }
+        }
+        i += 16;
+    }
     while i < n {
-        // Equal bytes, eight at a time while they last.
-        while i + 8 <= n && now[i..i + 8] == was[i..i + 8] {
-            i += 8;
+        match (open, now[i] != was[i]) {
+            (None, true) => open = Some(i),
+            (Some(first), false) => {
+                runs.push((first, i - first));
+                open = None;
+            }
+            _ => {}
         }
-        while i < n && now[i] == was[i] {
-            i += 1;
-        }
-        if i >= n {
-            break;
-        }
-        let first = i;
-        while i < n && now[i] != was[i] {
-            i += 1;
-        }
-        runs.push((first, i - first));
+        i += 1;
+    }
+    if let Some(first) = open {
+        runs.push((first, n - first));
     }
     runs
 }
@@ -5867,7 +5944,7 @@ pub(crate) fn place_move(copy: &Arc<Shadow>, bytes: u64, frame: u64) -> bool {
         }
         window_mirror(start, len, true)
     } else {
-        if CARD_BYTES[0].load(Ordering::Relaxed) + bytes > CARD_MOST {
+        if CARD_BYTES[0].load(Ordering::Relaxed) + bytes > card_most() {
             return false;
         }
         mirrored(start, len, true)
@@ -6892,3 +6969,81 @@ mod wide_chunk_tests {
         assert_eq!(after.load(Ordering::Relaxed), 16);
     }
 }
+
+#[cfg(test)]
+mod card_most_tests {
+    use super::{CARD_MOST, CARD_MOST_LARGE, card_most_for};
+    const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn small_cards_keep_the_old_cap() {
+        assert_eq!(card_most_for(None), CARD_MOST);
+        assert_eq!(card_most_for(Some(7 * GIB)), CARD_MOST);
+    }
+
+    #[test]
+    fn large_cards_take_a_quarter_up_to_the_ceiling() {
+        assert_eq!(card_most_for(Some(10 * GIB)), 10 * GIB / 4);
+        assert_eq!(card_most_for(Some(15 * GIB)), CARD_MOST_LARGE);
+    }
+}
+
+#[cfg(test)]
+mod changed_runs_tests {
+    use super::changed_runs;
+
+    /// The scalar walk `changed_runs` replaced: the oracle.
+    fn reference(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+        let n = now.len().min(was.len());
+        let mut runs = Vec::new();
+        let mut i = 0;
+        while i < n {
+            while i < n && now[i] == was[i] {
+                i += 1;
+            }
+            if i >= n {
+                break;
+            }
+            let first = i;
+            while i < n && now[i] != was[i] {
+                i += 1;
+            }
+            runs.push((first, i - first));
+        }
+        runs
+    }
+
+    #[test]
+    fn matches_the_scalar_walk_on_random_edits() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for len in [0usize, 1, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 100, 4096 + 13] {
+            for density in [0u64, 1, 8, 50, 100] {
+                let was: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+                let mut now = was.clone();
+                for b in now.iter_mut() {
+                    if next() % 100 < density {
+                        *b = b.wrapping_add(1 + (next() % 255) as u8);
+                    }
+                }
+                assert_eq!(changed_runs(&now, &was), reference(&now, &was), "len {len} density {density}");
+            }
+        }
+    }
+
+    #[test]
+    fn runs_across_block_edges_stay_whole() {
+        let was = vec![0u8; 64];
+        let mut now = was.clone();
+        now[14..35].fill(1);
+        now[63] = 1;
+        assert_eq!(changed_runs(&now, &was), vec![(14, 21), (63, 1)]);
+        assert_eq!(changed_runs(&now[..40], &was), vec![(14, 21)]);
+    }
+}
+

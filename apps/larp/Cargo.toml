@@ -47,6 +47,12 @@ tracy = ["larp-tracy/tracy"]
 # NVIDIA's Aftermath on Windows (`larp-gpu` `aftermath.rs`, `LARP_AFTERMATH`): built only
 # when asked for (`--features aftermath`).
 aftermath = ["larp-hle/aftermath"]
+# Release packaging: compile out `debug!`/`trace!` call sites (665 in the
+# hot crates) instead of filtering them at runtime. Turned on only by
+# `scripts/build-release.ps1`; the diag profile must not use it.
+lean = ["tracing/release_max_level_info"]
+# PGO instrumentation run (`scripts/build-pgo.ps1 -Stage Instrument` only).
+pgo = ["larp-hle/pgo"]
 
 [lints]
 workspace = true

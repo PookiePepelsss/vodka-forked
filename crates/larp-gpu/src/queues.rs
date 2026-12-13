@@ -177,6 +177,25 @@ pub(crate) const WHY_UNTOLD: usize = 3;
 /// a list that reuses a transient page another queue released): behind
 /// everything submitted before it on the other host queue.
 pub(crate) const WHY_SETUP: usize = 4;
+
+/// Whether a title list with a wait for earlier work (a pipeline sync)
+/// also orders its submission behind everything sent on the other host
+/// queue ([`WHY_SETUP`]; `LARP_SETUP_CROSS_QUEUE`, default on). On the
+/// console such a sync waits for its own queue only; off, the other queue
+/// is still waited for wherever the lists touch what its flights touch
+/// (`WHY_SHARED`), which keeps async compute overlapping. Off is an A/B
+/// switch only: these setup lists run before a list that reuses a
+/// transient page the other queue released, an aliasing hazard the touch
+/// tracking may not see. Test for flicker, corruption or missing effects.
+pub(crate) fn setup_cross_queue() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_SETUP_CROSS_QUEUE")
+            .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "OFF" | "false"));
+        tracing::info!(on, "queues: setup lists order across host queues (LARP_SETUP_CROSS_QUEUE)");
+        on
+    })
+}
 /// On the compute queue: behind the relay's fetch of card copies' pieces
 /// on the graphics queue (a wait on the relay's own fence).
 pub(crate) const WHY_FETCH: usize = 5;

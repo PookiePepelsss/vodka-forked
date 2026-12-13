@@ -94,8 +94,13 @@ fn wait_for_room(s: &Stream) {
         spins += 1;
         if spins < 64 {
             std::hint::spin_loop();
-        } else {
+        } else if spins < 128 {
             std::thread::yield_now();
+        } else {
+            // `yield_now` only gives way to threads of equal priority: from a
+            // raised audio thread it spun, and could keep the lower-priority
+            // DSP worker that frees the room off this core.
+            std::thread::sleep(std::time::Duration::from_micros(100));
         }
     }
     if spins > 0 && FULL.fetch_add(1, Ordering::Relaxed) == 0 {

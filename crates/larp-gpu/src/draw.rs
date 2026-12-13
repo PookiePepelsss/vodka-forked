@@ -2656,7 +2656,9 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Optio
     // Who asks: with the engine's size, it is what the reader may read.
     let ask = if size != 0 { Ask::sized(Who::RootCbv, size) } else { Ask::sizeless(Who::RootCbv) };
     if gpu % 256 == 0 {
-        shadow.refresh(list, address, len, ask);
+        if !root_refresh_repeats(list, shadow, address, len) {
+            shadow.refresh(list, address, len, ask);
+        }
         return Some(gpu);
     }
     // Memory the GPU owns: from its host copy, on the card where the list
@@ -2672,6 +2674,47 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Optio
     let (gpu, to) = list.scratch(len)?;
     list.defer_fill(to, address as *const u8, len as usize, crate::host::StepFrom::FillRoot);
     Some(gpu)
+}
+
+/// Most root views remembered per translator thread by
+/// [`root_refresh_repeats`].
+const ROOT_ASKED_MOST: usize = 32;
+
+thread_local! {
+    /// The root constant buffer refreshes this thread asked of one list at
+    /// one refresh key: `(key, [(copy, address, bytes)])`.
+    static ROOT_ASKED: std::cell::RefCell<((u64, u64), smallvec::SmallVec<[(usize, u64, u64); ROOT_ASKED_MOST]>)> =
+        std::cell::RefCell::new(((u64::MAX, u64::MAX), smallvec::SmallVec::new()));
+}
+
+/// Whether a refresh of `len` bytes at `address` of `shadow` was already
+/// asked of `list` by this thread under the list's current
+/// [`HostList::refresh_key`] (list and `refreshed` epoch unchanged), so
+/// [`crate::shadow::Shadow::refresh`] would only take the list's deferred
+/// lock to find the range already in `refreshed`; remembered when not.
+/// Copies whose card buffer is the layer's are never skipped
+/// (`Shadow::owned_use` notes open write locks per use), and diagnostics
+/// builds skip nothing so every ask is still counted.
+fn root_refresh_repeats(list: &HostList, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: u64, len: u64) -> bool {
+    if cfg!(feature = "diagnostics") || shadow.only_held() {
+        return false;
+    }
+    let key = list.refresh_key();
+    let entry = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
+    ROOT_ASKED.with_borrow_mut(|(at, asked)| {
+        if *at != key {
+            *at = key;
+            asked.clear();
+        }
+        if asked.contains(&entry) {
+            return true;
+        }
+        if asked.len() == ROOT_ASKED_MOST {
+            asked.remove(0);
+        }
+        asked.push(entry);
+        false
+    })
 }
 
 /// The user-data dword `USER_VIEW_BIAS` of the root view at `slot` of

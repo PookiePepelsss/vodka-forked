@@ -1,0 +1,126 @@
+# A/B runs of the layer's performance switches, one configuration per run.
+#
+#   1. Build once:       cargo build --release --locked -p larp --features lean
+#   2. Run a config:     .\scripts\ab-test.ps1 -Game 'F:\Games\Title\game_scarlett_master.exe' -Config baseline
+#      Play the SAME route each time (load the same save, ~3 minutes: walk, then drive
+#      through the city), then quit from the game's menu.
+#   3. Repeat step 2 for every config you want (see -List).
+#   4. Compare:          .\scripts\ab-test.ps1 -Summary
+#
+# Logs go to ab-logs\<config>-<time>.log beside this repository. Send the whole ab-logs
+# folder (or the -Summary output plus any run that looked wrong) back for analysis.
+# Watch for visual problems in every run: flicker, missing objects, black or corrupt
+# areas, hangs. Note them per config; a config that shows any is not kept.
+
+[CmdletBinding(DefaultParameterSetName = 'Run')]
+param(
+    [Parameter(ParameterSetName = 'Run', Mandatory)]
+    [string]$Game,
+    [Parameter(ParameterSetName = 'Run', Mandatory)]
+    [string]$Config,
+    [Parameter(ParameterSetName = 'Run')]
+    [ValidateSet('series-s', 'series-x')]
+    [string]$Console = 'series-x',
+    [Parameter(ParameterSetName = 'Run')]
+    [string]$Exe = '',
+    [Parameter(ParameterSetName = 'Summary', Mandatory)]
+    [switch]$Summary,
+    [Parameter(ParameterSetName = 'List', Mandatory)]
+    [switch]$List
+)
+
+$ErrorActionPreference = 'Stop'
+if (-not $Exe) { $Exe = Join-Path $PSScriptRoot '..\target\release\vodka.exe' }
+$logDir = Join-Path $PSScriptRoot '..\ab-logs'
+
+# Each config is the environment on top of the defaults. Order = suggested test order.
+$configs = [ordered]@{
+    # The new defaults (submit-ahead, heap/object direct, merged syncs on).
+    'baseline'      = @{}
+    # The old behaviour of the switches this round turned on by default.
+    'old-defaults'  = @{ LARP_SUBMIT_AHEAD = '0'; LARP_HEAP_DIRECT = '0'; LARP_OBJECT_DIRECT = '0'; LARP_MERGE_SYNCS = '0' }
+    # One opt-in each, on top of the new defaults.
+    'small-gfx'     = @{ LARP_SMALL_ON_GRAPHICS = '1' }
+    'latency-wait'  = @{ LARP_LATENCY_WAIT = '1'; LARP_MAX_FRAME_LATENCY = '2' }
+    'fence-early'   = @{ LARP_FENCE_WAIT_EARLY = '1' }
+    'swap3'         = @{ LARP_SWAP_BUFFERS = '3' }
+    # Fast-trace BLASes the game never compacts nor updates (watch RT shadows for holes).
+    'rt-safe'       = @{ LARP_RT_FAST_TRACE = 'safe' }
+    # Risky (aliasing hazard): watch for corruption.
+    'no-setup-xq'   = @{ LARP_SETUP_CROSS_QUEUE = '0' }
+    # Everything that looked good together (edit after the single runs).
+    'combined'      = @{ LARP_SMALL_ON_GRAPHICS = '1'; LARP_FENCE_WAIT_EARLY = '1'; LARP_SWAP_BUFFERS = '3' }
+}
+
+if ($List) {
+    foreach ($k in $configs.Keys) {
+        $vars = ($configs[$k].GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ' '
+        if (-not $vars) { $vars = '(defaults)' }
+        '{0,-14} {1}' -f $k, $vars
+    }
+    return
+}
+
+if ($Summary) {
+    $logs = Get-ChildItem -LiteralPath $logDir -Filter '*.log' -ErrorAction SilentlyContinue | Sort-Object Name
+    if (-not $logs) { throw "No logs in $logDir yet." }
+    $pattern = 'times between presents over (\d+) frames: shortest ([\d.]+) ms, median ([\d.]+), 95th percentile ([\d.]+), 99th\s+(?:percentile\s+)?([\d.]+)'
+    $rows = foreach ($log in $logs) {
+        $text = Get-Content -LiteralPath $log.FullName -Raw
+        $hits = [regex]::Matches($text, $pattern)
+        # Skip the first two reports (loading, settling).
+        $use = @($hits | Select-Object -Skip 2)
+        if ($use.Count -eq 0) { $use = @($hits) }
+        $median = @($use | ForEach-Object { [double]$_.Groups[3].Value })
+        $p99 = @($use | ForEach-Object { [double]$_.Groups[5].Value })
+        $mid = if ($median.Count) { ($median | Sort-Object)[[int][math]::Floor($median.Count / 2)] } else { 0 }
+        $low = if ($p99.Count) { ($p99 | Sort-Object)[[int][math]::Floor($p99.Count / 2)] } else { 0 }
+        $hitches = ([regex]::Matches($text, 'hitch: frame interval')).Count
+        $crash = $text -match '(?i)device removed|panicked|0xc0000005'
+        [pscustomobject]@{
+            Run       = $log.BaseName
+            Reports   = $use.Count
+            'Median ms' = [math]::Round($mid, 1)
+            'Median fps' = if ($mid) { [math]::Round(1000 / $mid, 1) } else { 0 }
+            '1% low fps' = if ($low) { [math]::Round(1000 / $low, 1) } else { 0 }
+            Hitches   = $hitches
+            Problem   = if ($crash) { 'CRASH/REMOVED' } else { '' }
+        }
+    }
+    $rows | Format-Table -AutoSize
+    'perf lines of the last run of each config:'
+    foreach ($log in $logs) {
+        $perf = Select-String -LiteralPath $log.FullName -Pattern 'perf:' | Select-Object -Last 2
+        if ($perf) { "  $($log.BaseName):"; $perf | ForEach-Object { '    ' + $_.Line.Trim() } }
+    }
+    return
+}
+
+if (-not $configs.Contains($Config)) { throw "Unknown config '$Config'. Use -List." }
+$Exe = [IO.Path]::GetFullPath($Exe)
+if (-not (Test-Path -LiteralPath $Exe)) { throw "No vodka.exe at $Exe. Build first: cargo build --release --locked -p larp --features lean" }
+if (-not (Test-Path -LiteralPath $Game)) { throw "No game executable at $Game." }
+New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+$out = Join-Path $logDir "$Config-$stamp.log"
+$err = Join-Path $logDir "$Config-$stamp.err.log"
+
+# The run's environment: the config's switches, plus the same reporting in every run.
+$set = @{ LARP_HITCH_MS = '50'; LARP_FRAME_RATE = '60' } + $configs[$Config]
+$saved = @{}
+foreach ($k in $set.Keys) { $saved[$k] = [Environment]::GetEnvironmentVariable($k, 'Process') }
+try {
+    foreach ($k in $set.Keys) { [Environment]::SetEnvironmentVariable($k, $set[$k], 'Process') }
+    Write-Host "Config '$Config': $((($set.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ' '))"
+    Write-Host "Play the route, then quit from the game's menu. Log: $out"
+    $p = Start-Process -FilePath $Exe -ArgumentList @('run', "`"$Game`"", '--execute', '--console', $Console) `
+        -RedirectStandardOutput $out -RedirectStandardError $err -PassThru -Wait -NoNewWindow
+    # One file per run: the error stream (where the log lines go) after the output.
+    if (Test-Path -LiteralPath $err) {
+        Add-Content -LiteralPath $out -Value (Get-Content -LiteralPath $err -Raw)
+        Remove-Item -LiteralPath $err
+    }
+    Write-Host "Exit code $($p.ExitCode). Saved $out"
+} finally {
+    foreach ($k in $saved.Keys) { [Environment]::SetEnvironmentVariable($k, $saved[$k], 'Process') }
+}

@@ -57,19 +57,21 @@ use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Relaxed, Orderin
 
 /// Bytes of a stripe: the heap's title range is cut into stripes of this
 /// size from address 0.
-const SPAN: usize = 64 << 10;
+/// (Was 64 KiB. Most writes are a few hundred bytes: one queued copy
+/// marked its whole 64 KiB stripe pending, so every later write into the
+/// stripe queued too. A 1440p city run: 4,000 writes a frame, 1,200-2,100
+/// queued only for that, 60 % in place. Each stripe is judged on its own,
+/// so a smaller one is as safe; it costs two marks a stripe, ~700 KB for a
+/// 174 MB heap.)
+const SPAN: usize = 4 << 10;
 
-/// `LARP_HEAP_DIRECT=1` (opt-in, default off): whether the fed heap is requested
-/// in CPU-mapped card memory (`D3D12_HEAP_TYPE_GPU_UPLOAD`). Hosts without GPU
-/// upload heaps fall back to the copy queue regardless. Read once.
+/// `LARP_HEAP_DIRECT` (on by default; `0` or `off` disables): whether the fed
+/// heap is requested in CPU-mapped card memory (`D3D12_HEAP_TYPE_GPU_UPLOAD`).
+/// Hosts without GPU upload heaps fall back to the copy queue regardless.
+/// Read once.
 pub(crate) fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("LARP_HEAP_DIRECT").is_ok_and(|v| {
-            let v = v.trim();
-            v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
-        })
-    })
+    *ON.get_or_init(|| crate::perf_flags::default_on("LARP_HEAP_DIRECT"))
 }
 
 /// Whether the fed heap may be made in CPU-mapped card memory: requires
@@ -294,7 +296,11 @@ pub(super) fn written(epoch: u64, n: usize) {
     };
     #[cfg(not(target_arch = "x86_64"))]
     std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-    WRITING[(epoch & 1) as usize].fetch_sub(n as u64, Release);
+    let writing = &WRITING[(epoch & 1) as usize];
+    if writing.fetch_sub(n as u64, Release) == n as u64 {
+        // The last writer of the epoch: wake a cut parked in [`wait_written`].
+        crate::fence::wake_address(writing.as_ptr().cast());
+    }
 }
 
 /// Submission `number` is past its last take of the feed's copies, under the
@@ -338,9 +344,12 @@ pub(super) fn write_order() -> std::sync::MutexGuard<'static, ()> {
 }
 
 /// Waits until the writes in place of `epoch` (decided before its cut) have
-/// their bytes in the card buffer: a short spin, then yields, then 1 ms sleep
-/// backoff to avoid Windows priority-inversion starvation. The feed's lock is
-/// not held.
+/// their bytes in the card buffer: a short spin, then a park on the
+/// counter's address that the last writer wakes ([`written`]). A fixed 1 ms
+/// sleep step here used to add up to a millisecond to the submission; the
+/// 1 ms park timeout stays only as a backstop for a missed wake. Parking
+/// (not spinning) also avoids Windows priority-inversion starvation. The
+/// feed's lock is not held.
 pub(super) fn wait_written(epoch: u64) {
     let writing = &WRITING[(epoch & 1) as usize];
     for _ in 0..2_000 {
@@ -349,13 +358,15 @@ pub(super) fn wait_written(epoch: u64) {
         }
         std::hint::spin_loop();
     }
-    let mut yields = 0u32;
-    while writing.load(Acquire) != 0 {
-        if yields < 256 {
-            yields += 1;
-            std::thread::yield_now();
-        } else {
-            std::thread::sleep(std::time::Duration::from_millis(1));
+    loop {
+        let seen = writing.load(Acquire);
+        if seen == 0 {
+            return;
+        }
+        // SAFETY: `WRITING` is a static 8-byte aligned atomic; `seen` lives on
+        // this stack frame for the call.
+        unsafe {
+            crate::fence::wait_on_address(writing.as_ptr().cast(), (&raw const seen).cast(), 8, 1);
         }
     }
 }

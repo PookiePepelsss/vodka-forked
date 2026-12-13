@@ -23,6 +23,12 @@ fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
         .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"))
 }
 
+/// A switch that is on unless its variable says `0` or `off` (read each
+/// call; callers keep the answer in their own `OnceLock`).
+pub(crate) fn default_on(var: &str) -> bool {
+    flag_on(std::env::var_os(var).as_deref())
+}
+
 /// Texture events' upload arenas (`crate::texevents`): one thread makes the
 /// next arena while the others wait for it, arenas made and not needed are
 /// kept as spares, and the next is made in the background while the current

@@ -1,4 +1,17 @@
-# VODKA
+# VODKA Forked
+
+> **VODKA Forked** is an unofficial fork of [VODKA](https://github.com/skuza-oss/vodka) by **skuza** (itself a fork of `larp`), licensed under the GNU GPL v3.0 like the original. It is not affiliated with or endorsed by skuza. All credit for VODKA goes to skuza and its contributors.
+>
+> **What this fork changes** (on top of VODKA v0.7.0, `ad61e45`):
+> - Performance work in the layer: translator threads pinned to fast cores plus spill threads on efficiency cores, largest-first list translation, a shorter frame-limiter spin, 4 KiB fed-heap stripes (far more writes in place), small uploads on the graphics queue, merged repeated full barriers, VRAM-scaled card copy budget, FXC level-3 compiles for the layer's own passes, and opt-in switches (`LARP_FENCE_WAIT_EARLY`, `LARP_SWAP_BUFFERS`, `LARP_LATENCY_WAIT`, `LARP_RT_FAST_TRACE=safe`, `LARP_HEAP_SCATTER_MIN`).
+> - More diagnostics in the log: `perf:` lines, `prep_top=` in hitch lines, slow translated calls, global table lock waits.
+> - Upstream pull requests merged locally: #1285, #1324, #1329, #1330.
+> - The launcher is renamed **VODKA Forked**, keeps its data in its own folder, and updates from this repository's releases.
+> - `scripts/play.ps1`, `scripts/ab-test.ps1` and `scripts/build-pgo.ps1` for running, comparing and PGO-building the layer.
+>
+> Measured on one test PC at 1440p: about +20 % median frame rate and +18 % 1 % lows over the v0.7.0 baseline build, with fewer hitches. Results on other hardware will differ.
+
+## Original VODKA README
 
 **[💬 Join VODKA on Fluxer](https://fluxer.gg/KWtkSeP9)** · **[☕ Support on Ko-fi](https://ko-fi.com/skuza)**
 

@@ -24,25 +24,46 @@ const ORIGIN: u32 = 0;
 /// frame early).
 const TOKEN_ON_TIMEOUT: u32 = 2;
 const SIXTIETH: Duration = Duration::from_micros(16_667);
-/// Final spin-wait margin before a frame-wait deadline (`1.5 ms`), absorbing
-/// Windows `sleep()` timer overshoot (~0.5–1.5 ms) for smooth 30/40/60 FPS cap
-/// frame pacing.
-const SPIN_MARGIN: Duration = Duration::from_micros(1500);
+/// Default final spin-wait margin before a frame-wait deadline (`0.5 ms`).
+/// `std::thread::sleep` on Windows waits on a high-resolution waitable timer
+/// and the runtime sets a 1 ms timer period, so overshoot is ~0.1–0.5 ms; the
+/// old 1.5 ms margin burned ~9% of a P-core at 60 FPS spinning.
+const DEFAULT_SPIN_MARGIN: Duration = Duration::from_micros(500);
+/// Largest margin `LARP_FRAME_SPIN_US` may ask for.
+const MOST_SPIN_MARGIN: Duration = Duration::from_micros(5000);
+
+/// `LARP_FRAME_SPIN_US`'s value as a margin: microseconds, clamped to
+/// [`MOST_SPIN_MARGIN`]; unset or unparsable is [`DEFAULT_SPIN_MARGIN`].
+fn parse_spin_margin(value: Option<&str>) -> Duration {
+    value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(DEFAULT_SPIN_MARGIN, |us| Duration::from_micros(us).min(MOST_SPIN_MARGIN))
+}
+
+/// The spin margin in use (`LARP_FRAME_SPIN_US`, read once).
+fn spin_margin() -> Duration {
+    static MARGIN: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *MARGIN.get_or_init(|| {
+        let margin = parse_spin_margin(std::env::var("LARP_FRAME_SPIN_US").ok().as_deref());
+        tracing::info!(us = margin.as_micros() as u64, "frame limiter spin margin (LARP_FRAME_SPIN_US)");
+        margin
+    })
+}
 
 /// Splits a wait duration into `(coarse_sleep, spin_tail)`: sleeps up to
-/// [`SPIN_MARGIN`] before the deadline and spins the remaining tail.
-fn sleep_spin_split(wait: Duration) -> (Duration, Duration) {
+/// `margin` before the deadline and spins the remaining tail.
+fn sleep_spin_split(wait: Duration, margin: Duration) -> (Duration, Duration) {
     if wait.is_zero() {
         return (Duration::ZERO, Duration::ZERO);
     }
-    if wait > SPIN_MARGIN {
-        (wait - SPIN_MARGIN, SPIN_MARGIN)
+    if wait > margin {
+        (wait - margin, margin)
     } else {
         (Duration::ZERO, wait)
     }
 }
 
-/// Hybrid sleep + `SPIN_MARGIN` spin tail wait; returns immediately when
+/// Hybrid sleep + [`spin_margin`] spin tail wait; returns immediately when
 /// `wait` is zero.
 fn sleep_then_spin(wait: Duration) {
     if wait.is_zero() {
@@ -51,7 +72,7 @@ fn sleep_then_spin(wait: Duration) {
     let Some(deadline) = Instant::now().checked_add(wait) else {
         return;
     };
-    let (coarse, _) = sleep_spin_split(wait);
+    let (coarse, _) = sleep_spin_split(wait, spin_margin());
     if !coarse.is_zero() {
         std::thread::sleep(coarse);
     }
@@ -294,23 +315,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sleep_spin_split_keeps_zero_overhead_and_caps_spin_tail_at_1500us() {
-        assert_eq!(sleep_spin_split(Duration::ZERO), (Duration::ZERO, Duration::ZERO));
+    fn sleep_spin_split_keeps_zero_overhead_and_caps_spin_tail_at_margin() {
+        let m = Duration::from_micros(1500);
+        assert_eq!(sleep_spin_split(Duration::ZERO, m), (Duration::ZERO, Duration::ZERO));
         assert_eq!(
-            sleep_spin_split(Duration::from_micros(500)),
+            sleep_spin_split(Duration::from_micros(500), m),
             (Duration::ZERO, Duration::from_micros(500))
         );
         assert_eq!(
-            sleep_spin_split(Duration::from_micros(1500)),
+            sleep_spin_split(Duration::from_micros(1500), m),
             (Duration::ZERO, Duration::from_micros(1500))
         );
         assert_eq!(
-            sleep_spin_split(Duration::from_micros(1501)),
+            sleep_spin_split(Duration::from_micros(1501), m),
             (Duration::from_micros(1), Duration::from_micros(1500))
         );
         assert_eq!(
-            sleep_spin_split(SIXTIETH),
-            (Duration::from_micros(16_667 - 1500), Duration::from_micros(1500))
+            sleep_spin_split(SIXTIETH, Duration::from_micros(400)),
+            (Duration::from_micros(16_667 - 400), Duration::from_micros(400))
+        );
+        assert_eq!(
+            sleep_spin_split(SIXTIETH, Duration::ZERO),
+            (SIXTIETH, Duration::ZERO)
         );
 
         let t0 = Instant::now();
@@ -318,6 +344,15 @@ mod tests {
         assert!(t0.elapsed() < Duration::from_millis(5));
 
         sleep_then_spin(Duration::MAX);
+    }
+
+    #[test]
+    fn spin_margin_defaults_and_clamps() {
+        assert_eq!(parse_spin_margin(None), DEFAULT_SPIN_MARGIN);
+        assert_eq!(parse_spin_margin(Some("garbage")), DEFAULT_SPIN_MARGIN);
+        assert_eq!(parse_spin_margin(Some(" 1500 ")), Duration::from_micros(1500));
+        assert_eq!(parse_spin_margin(Some("0")), Duration::ZERO);
+        assert_eq!(parse_spin_margin(Some("99999")), MOST_SPIN_MARGIN);
     }
 
     #[test]
