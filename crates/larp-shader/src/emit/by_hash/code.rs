@@ -1622,6 +1622,126 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
             0x041D_0506,
         ],
     },
+    // The title packs 16-pixel lighting tiles into a word. At render widths above 4096,
+    // keep the ninth X bit in bit 30 so column 256 does not alias column 0 or spill into Y.
+    // These rules match the original classification writer and shadow readers by full code key.
+    // Ultrawide 16-pixel lighting tiles: CS_WriteRTClassificationResults_71bbdf9d_Wrapped.
+    Code { len: 4544, fnv: 0x4fdbe2f0c8d3ea21, from: 0x1064, to: 0x106c, every_host: true, words: &[0xbf820027, 0xbf800000] },
+    Code { len: 4544, fnv: 0x4fdbe2f0c8d3ea21, from: 0x1104, to: 0x1128, every_host: true, words: &[0xd5480025, 0x02051101, 0xd76f0025, 0x040d3d25, 0x384a0525, 0xd7710025, 0x0495ff01, 0x000000ff, 0xbf82ffd1] },
+    // Ultrawide 16-pixel lighting tiles: CS_ShadowRenderTiledMisc_9945271c_Wrapped.
+    Code { len: 21952, fnv: 0x0917a771dab2234e, from: 0xc8, to: 0xd0, every_host: true, words: &[0xbf821511, 0xbf800000] },
+    Code { len: 21952, fnv: 0x0917a771dab2234e, from: 0x5510, to: 0x552c, every_host: true, words: &[0x9388ff07, 0x00080000, 0xbf0d9e07, 0xbf840001, 0xbe881d88, 0xbf078008, 0xbf82eae9] },
+    // Ultrawide 16-pixel lighting tiles: CS_ShadowRenderTiledCascadesCB_9945271c_Wrapped.
+    Code { len: 71424, fnv: 0xd4adcd05ee099342, from: 0xd0, to: 0xd8, every_host: true, words: &[0xbf824561, 0xbf800000] },
+    Code { len: 71424, fnv: 0xd4adcd05ee099342, from: 0x11658, to: 0x11674, every_host: true, words: &[0x9388ff07, 0x00080000, 0xbf0d9e07, 0xbf840001, 0xbe881d88, 0xbf078008, 0xbf82ba99] },
+    // Ultrawide 16-pixel lighting tiles: CS_ShadowRenderTiledMiscCB_9945271c_Wrapped.
+    Code { len: 22080, fnv: 0xcd1ef5505958122c, from: 0xd0, to: 0xd8, every_host: true, words: &[0xbf82152e, 0xbf800000] },
+    Code { len: 22080, fnv: 0xcd1ef5505958122c, from: 0x558c, to: 0x55a8, every_host: true, words: &[0x938cff07, 0x00080000, 0xbf0d9e07, 0xbf840001, 0xbe8c1d88, 0xbf07800c, 0xbf82eacc] },
+    // Ultrawide 16-pixel lighting tiles: CS_ShadowRenderTiledCascadesAlpha_9945271c_Wrapped.
+    Code { len: 40320, fnv: 0x035ee4272b050f33, from: 0xc8, to: 0xd0, every_host: true, words: &[0xbf822705, 0xbf800000] },
+    Code { len: 40320, fnv: 0x035ee4272b050f33, from: 0x9ce0, to: 0x9cfc, every_host: true, words: &[0x9388ff07, 0x00080000, 0xbf0d9e07, 0xbf840001, 0xbe881d88, 0xbf078008, 0xbf82d8f5] },
+    // Ultrawide 16-pixel lighting tiles: CS_ShadowRenderTiledCascadesAlphaCB_9945271c_Wrapped.
+    Code { len: 85120, fnv: 0xdf3a5dc84c081844, from: 0xd0, to: 0xd8, every_host: true, words: &[0xbf8252c9, 0xbf800000] },
+    Code { len: 85120, fnv: 0xdf3a5dc84c081844, from: 0x14bf8, to: 0x14c14, every_host: true, words: &[0x9388ff07, 0x00080000, 0xbf0d9e07, 0xbf840001, 0xbe881d88, 0xbf078008, 0xbf82ad31] },
+    // Ultrawide 16-pixel lighting tiles: CS_ShadowRenderTiledMiscAlpha_9945271c_Wrapped.
+    Code { len: 33152, fnv: 0x63a56f992e2f3a19, from: 0xc8, to: 0xd0, every_host: true, words: &[0xbf822009, 0xbf800000] },
+    Code { len: 33152, fnv: 0x63a56f992e2f3a19, from: 0x80f0, to: 0x810c, every_host: true, words: &[0x9388ff07, 0x00080000, 0xbf0d9e07, 0xbf840001, 0xbe881d88, 0xbf078008, 0xbf82dff1] },
+    // Ultrawide 16-pixel lighting tiles: CS_ShadowRenderTiledMiscHair_9945271c_Wrapped.
+    Code { len: 33472, fnv: 0xcc446873c99767c6, from: 0xc8, to: 0xd0, every_host: true, words: &[0xbf82205c, 0xbf800000] },
+    Code { len: 33472, fnv: 0xcc446873c99767c6, from: 0x823c, to: 0x8258, every_host: true, words: &[0x9388ff07, 0x00080000, 0xbf0d9e07, 0xbf840001, 0xbe881d88, 0xbf078008, 0xbf82df9e] },
+    // Ultrawide 16-pixel lighting tiles: CS_ShadowRenderTiledMiscHairAlpha_9945271c_Wrapped.
+    Code { len: 37056, fnv: 0xbc6b84f7f5d6c802, from: 0xc8, to: 0xd0, every_host: true, words: &[0xbf8223d2, 0xbf800000] },
+    Code { len: 37056, fnv: 0xbc6b84f7f5d6c802, from: 0x9014, to: 0x9030, every_host: true, words: &[0x9388ff07, 0x00080000, 0xbf0d9e07, 0xbf840001, 0xbe881d88, 0xbf078008, 0xbf82dc28] },
+    // Ultrawide 16-pixel lighting tiles: CS_ShadowRenderTiledCascadesPPPC_9945271c_Wrapped.
+    Code { len: 63808, fnv: 0x9b9e3450dbb6e9d8, from: 0xcc, to: 0xd4, every_host: true, words: &[0xbf823dee, 0xbf800000] },
+    Code { len: 63808, fnv: 0x9b9e3450dbb6e9d8, from: 0xf888, to: 0xf8a4, every_host: true, words: &[0x9380ff01, 0x00080000, 0xbf0d9e01, 0xbf840001, 0xbe801d88, 0xbf078000, 0xbf82c20c] },
+    // Ultrawide 16-pixel lighting tiles: CS_ShadowRenderTiledMiscPPPC_9945271c_Wrapped.
+    Code { len: 42304, fnv: 0x17f9240363e26df1, from: 0xcc, to: 0xd4, every_host: true, words: &[0xbf8228f9, 0xbf800000] },
+    Code { len: 42304, fnv: 0x17f9240363e26df1, from: 0xa4b4, to: 0xa4d0, every_host: true, words: &[0x9380ff01, 0x00080000, 0xbf0d9e01, 0xbf840001, 0xbe801d88, 0xbf078000, 0xbf82d701] },
+    // Ultrawide 16-pixel lighting tiles: CS_ShadowRenderTiledCascadesCBPPPC_9945271c_Wrapped.
+    Code { len: 141120, fnv: 0x090b81b61726b685, from: 0xd4, to: 0xdc, every_host: true, words: &[0xbf821371, 0xbf800000] },
+    Code { len: 141120, fnv: 0x090b81b61726b685, from: 0x4e78, to: 0x4e80, every_host: true, words: &[0xbf827611, 0xbf82ec97] },
+    Code { len: 141120, fnv: 0x090b81b61726b685, from: 0x4e98, to: 0x4ea0, every_host: true, words: &[0xbf82760c, 0xbf827601] },
+    Code { len: 141120, fnv: 0x090b81b61726b685, from: 0x226a4, to: 0x226d8, every_host: true, words: &[0x9380ff01, 0x00080000, 0xbf0d9e01, 0xbf840001, 0xbe801d88, 0xbf078000, 0xbf8289ef, 0x939fff68, 0x00090005, 0xbf8289ed, 0x9382ff59, 0x00080000, 0xbf8289f2] },
+    // Ultrawide 16-pixel lighting tiles: CS_ShadowRenderTiledMiscCBPPPC_9945271c_Wrapped.
+    Code { len: 43136, fnv: 0x5139d6e7cb9a2f18, from: 0xd0, to: 0xd8, every_host: true, words: &[0xbf8229cb, 0xbf800000] },
+    Code { len: 43136, fnv: 0x5139d6e7cb9a2f18, from: 0xa800, to: 0xa81c, every_host: true, words: &[0x9387ff08, 0x00080000, 0xbf0d9e08, 0xbf840001, 0xbe871d88, 0xbf078007, 0xbf82d62f] },
+    // Ultrawide 16-pixel lighting tiles: CS_ShadowRenderTiledCascadesAlphaPPPC_9945271c_Wrapped.
+    Code { len: 78976, fnv: 0x9f3ecbb09d362bb3, from: 0xcc, to: 0xd4, every_host: true, words: &[0xbf824cc4, 0xbf800000] },
+    Code { len: 78976, fnv: 0x9f3ecbb09d362bb3, from: 0x133e0, to: 0x133fc, every_host: true, words: &[0x9380ff01, 0x00080000, 0xbf0d9e01, 0xbf840001, 0xbe801d88, 0xbf078000, 0xbf82b336] },
+    // Ultrawide 16-pixel lighting tiles: CS_ShadowRenderTiledCascadesAlphaCBPPPC_9945271c_Wrapped.
+    Code { len: 169536, fnv: 0x4b8383b7f3bba33c, from: 0xd4, to: 0xdc, every_host: true, words: &[0xbf824127, 0xbf800000] },
+    Code { len: 169536, fnv: 0x4b8383b7f3bba33c, from: 0x10550, to: 0x10558, every_host: true, words: &[0xbf82641f, 0xbf82bee1] },
+    Code { len: 169536, fnv: 0x4b8383b7f3bba33c, from: 0x10570, to: 0x10578, every_host: true, words: &[0xbf82641a, 0xbf82640f] },
+    Code { len: 169536, fnv: 0x4b8383b7f3bba33c, from: 0x295b4, to: 0x295e8, every_host: true, words: &[0x9380ff01, 0x00080000, 0xbf0d9e01, 0xbf840001, 0xbe801d88, 0xbf078000, 0xbf829be1, 0x939fff52, 0x00090005, 0xbf829bdf, 0x9382ff53, 0x00080000, 0xbf829be4] },
+    // Ultrawide 16-pixel lighting tiles: CS_ShadowRenderTiledMiscAlphaPPPC_9945271c_Wrapped.
+    Code { len: 65280, fnv: 0x9bfb6abd44b29e99, from: 0xcc, to: 0xd4, every_host: true, words: &[0xbf823f68, 0xbf800000] },
+    Code { len: 65280, fnv: 0x9bfb6abd44b29e99, from: 0xfe70, to: 0xfe8c, every_host: true, words: &[0x9380ff01, 0x00080000, 0xbf0d9e01, 0xbf840001, 0xbe801d88, 0xbf078000, 0xbf82c092] },
+    // Ultrawide 16-pixel lighting tiles: CS_ShadowRenderTiledMiscHairPPPC_9945271c_Wrapped.
+    Code { len: 65280, fnv: 0x8224245bd4cbfcf6, from: 0xcc, to: 0xd4, every_host: true, words: &[0xbf823f5d, 0xbf800000] },
+    Code { len: 65280, fnv: 0x8224245bd4cbfcf6, from: 0xfe44, to: 0xfe60, every_host: true, words: &[0x9380ff01, 0x00080000, 0xbf0d9e01, 0xbf840001, 0xbe801d88, 0xbf078000, 0xbf82c09d] },
+    // Ultrawide 16-pixel lighting tiles: CS_ShadowRenderTiledMiscHairAlphaPPPC_9945271c_Wrapped.
+    Code { len: 72448, fnv: 0x9f01b41d71619e8d, from: 0xcc, to: 0xd4, every_host: true, words: &[0xbf82465d, 0xbf800000] },
+    Code { len: 72448, fnv: 0x9f01b41d71619e8d, from: 0x11a44, to: 0x11a60, every_host: true, words: &[0x9380ff01, 0x00080000, 0xbf0d9e01, 0xbf840001, 0xbe801d88, 0xbf078000, 0xbf82b99d] },
+    // CS_GenerateRayCoords (022eb4531da1421b), the atmospheric fog's classifier (issue #271,
+    // larp #2998): rectangular patches of the previous frame's sky while panning past a bright
+    // sky. Each group emits a 2x2 block of fog reconstruction tiles into one of two compacted
+    // lists (an atomic reservation, then a store of the packed x:y). The final group can extend
+    // one tile past the visible grid on either axis; a padded lane then takes a list slot, and
+    // valid tiles are left out of the indirect reconstruction work. Padding must never take a
+    // slot from either list: each lane past the grid is masked after the barriers and the
+    // intermediate texture writes and before the reservation, with the same dimensions as the
+    // list stride (s[12:13], the constants at 0xb90). A 16384x16384 D3D12 fog image has at most
+    // 2048x2048 8x8 tiles, so even two lists of width*height entries fit signed 32-bit indices.
+    // Surviving lanes keep the title's list selection, descriptor, index and packed coordinate.
+    // The last instruction keeps its original offset: the code is followed by a PC-relative
+    // lookup table read during the preceding texture work. (crates/larp-shader/tests/
+    // fog_tile_bounds.rs decodes the guard and runs it on synthetic grids.)
+    Code {
+        len: 2240,
+        fnv: 0x344d_95a2_00f6_26b7,
+        from: 0x708,
+        to: 0x718,
+        every_host: true,
+        words: &[
+            0xBF88_002A, // 708 s_cbranch_execz 0x7b4 (the same exit, after the last barrier)
+            0xF424_0318, // 70c s_buffer_load_dwordx2 s[12:13], s[48:51], 0xb90 (width, height)
+            0xFA00_0B90, // 710
+            0xBF8C_C07F, // 714 s_waitcnt lgkmcnt(0)
+        ],
+    },
+    Code {
+        len: 2240,
+        fnv: 0x344d_95a2_00f6_26b7,
+        from: 0x750,
+        to: 0x75c,
+        every_host: true,
+        words: include!("fog_tile_bounds.rs"),
+    },
+    Code {
+        len: 2240,
+        fnv: 0x344d_95a2_00f6_26b7,
+        from: 0x76c,
+        to: 0x780,
+        every_host: true,
+        words: &[
+            0xD501_0002, // 76c v_cndmask_b32 v2, 1, 0, s4 (folds the list-select XOR)
+            0x0011_0081, // 770
+            0xD76F_0000, // 774 v_lshl_or_b32 v0, v0, 16, v5 (packs x:y)
+            0x0415_2100, // 778
+            0x7E02_0280, // 77c v_mov_b32 v1, 0 (an unused output channel)
+        ],
+    },
+    Code {
+        len: 2240,
+        fnv: 0x344d_95a2_00f6_26b7,
+        from: 0x798,
+        to: 0x79c,
+        every_host: true,
+        words: &[
+            0x9304_0D0C, // 798 s_mul_i32 s4, s12, s13 (the list stride)
+        ],
+    },
     // 9a33a94e28209a2f, CS_TemporalResolve2_Water, at ratio 1 (the water trace size, size CBV
     // +0x20, equal to the water full size, +0x50). The program is a half-resolution build in
     // its pixel mapping: the thread coordinate (v10, v11) is the trace texel of every ray-info,

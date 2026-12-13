@@ -279,11 +279,20 @@ fn make_ready() -> Option<Ready> {
     if !off() {
         tracing::info!(mb = size >> 20, "host ray tracing: on, the triangles' positions are copied into a pool");
     }
-    let dwords = COUNTS_DWORDS;
-    let (counts, data) = host.shared_buffer(crate::hostmem::Pool::RayTracing, u64::from(dwords) * 4)?;
+    let bytes = u64::from(COUNTS_DWORDS) * 4;
+    // Only diagnostics builds read the counts on the CPU; elsewhere they are
+    // a root UAV the shaders' InterlockedAdds hit, kept in the card's memory
+    // (committed, so zeroed) instead of over the bus.
+    #[cfg(feature = "diagnostics")]
+    let (counts, data) = {
+        let (counts, data) = host.shared_buffer(crate::hostmem::Pool::RayTracing, bytes)?;
+        // SAFETY: the mapping of a buffer of that many bytes.
+        unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
+        (counts, data)
+    };
+    #[cfg(not(feature = "diagnostics"))]
+    let counts = host.uav_buffer(crate::hostmem::Pool::RayTracing, bytes)?;
     crate::host::name(&counts, || "host ray tracing counts".into());
-    // SAFETY: the mapping of a buffer of that many bytes.
-    unsafe { std::ptr::write_bytes(data, 0, dwords as usize * 4) };
     let empty = make_empty(host, &device)?;
     // SAFETY: live buffers owned by `Ready` for the process lifetime.
     let empty_gpu = unsafe { empty.GetGPUVirtualAddress() };
@@ -3755,17 +3764,22 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 flags &= !0x20;
             }
             let updating = flags & 0x20 != 0;
-            if updating {
+            if updating && larp_shader::emit::host_nvidia() {
                 // In-place AS updates must not re-flag ALLOW_COMPACTION or emit post-build
                 // compacted-size queries on NVIDIA, avoiding Xid 109 / CardWait hangs on
-                // updated/compacted BLASes.
+                // updated/compacted BLASes. Elsewhere an update keeps the flags of the build it
+                // updates, as D3D12 requires: on AMD (RX 7800 XT), dropping ALLOW_COMPACTION
+                // caused compacting copies of updated structures to be rejected as oversized
+                // and rays missed those structures (iceboerg00/larp-amd 5414ec2).
                 flags &= !ALLOW_COMPACTION;
             }
             let instance_descs = instances.map_or(0, |t| t.0);
             let inputs = host_inputs(job.top, flags, job.count, &job.geometries, instance_descs);
             let info = job.info;
             // Keep the driver allocation outside the structure map's write lock.
-            let post_for_job = compaction_buffer(&post, flags, || post_build(max_slots));
+            // Only a full build can emit a compacted size post-build query.
+            let post_flags = if updating { flags & !ALLOW_COMPACTION } else { flags };
+            let post_for_job = compaction_buffer(&post, post_flags, || post_build(max_slots));
             // (buffer, address, the structure's range of a slab) it is built into. One the
             // title allocated: at its destination, in its block ([`placed`]), the console's
             // structure the same bytes; an update is in place there. A rehydrate's (a prebuilt
