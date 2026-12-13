@@ -1278,7 +1278,9 @@ pub fn landed(into: Destination, ok: bool) {
 /// The drain still resolves every reference and owns the command order.
 /// Adapted from larpcity/larp#5698, including VODKA's GPU detile ops.
 pub(crate) fn prepare_burst(ops: &[Op]) {
-    const MIN_BATCH: usize = 64;
+    // (Was 64: an ordinary streaming burst of a dozen new textures was made
+    // one by one on the submitting thread, `tex_make` in long frames.)
+    const MIN_BATCH: usize = 8;
     if ops.len() < MIN_BATCH {
         return;
     }
@@ -2103,7 +2105,10 @@ impl Store {
 
 /// An explicit launch limit takes precedence over the target-based ceiling.
 fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
-    cap.unwrap_or_else(|| (target / 24).clamp(128 << 20, 512 << 20))
+    // Cards with a 13 GiB target or more (16 GB and up) keep up to 1 GiB:
+    // 512 MiB was reached by every such card.
+    let most = if target >= 13 << 30 { 1 << 30 } else { 512 << 20 };
+    cap.unwrap_or_else(|| (target / 24).clamp(128 << 20, most))
 }
 
 /// `LARP_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.
@@ -3831,7 +3836,11 @@ mod kept_limit_tests {
     fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
         assert_eq!(kept_limit(0, None), 128 << 20);
         assert_eq!(kept_limit(7680 << 20, None), 320 << 20);
-        assert_eq!(kept_limit(u64::MAX, None), 512 << 20);
+        // A 12 GiB target stays under the 512 MiB ceiling of smaller cards;
+        // 13 GiB and up (16 GB cards) may keep up to 1 GiB.
+        assert_eq!(kept_limit(12 << 30, None), 512 << 20);
+        assert_eq!(kept_limit(14 << 30, None), (14u64 << 30) / 24);
+        assert_eq!(kept_limit(u64::MAX, None), 1 << 30);
         assert_eq!(kept_limit(7680 << 20, Some(0)), 0);
         assert_eq!(kept_limit(7680 << 20, Some(1024 << 20)), 1024 << 20);
     }

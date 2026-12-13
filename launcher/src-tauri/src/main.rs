@@ -83,7 +83,7 @@ fn check_path(key: String, path: PathBuf) -> Reply<()> {
 // writer, then releases the mutex so a late IPC cannot block the UI thread
 // (including CloseRequested) during a download.
 fn settings_write(io: &Mutex<bool>) -> Reply<std::sync::MutexGuard<'_, bool>> {
-    let frozen = io.lock().unwrap();
+    let frozen = io.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if *frozen {
         return Err("An update is in progress".into());
     }
@@ -91,11 +91,11 @@ fn settings_write(io: &Mutex<bool>) -> Reply<std::sync::MutexGuard<'_, bool>> {
 }
 
 fn freeze_for_update<T>(io: &Mutex<bool>, update: impl FnOnce() -> Result<T>) -> Result<T> {
-    *io.lock().unwrap() = true;
+    *io.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = true;
     let result = update();
     // On success the replacement process owns settings from now on.
     if result.is_err() {
-        *io.lock().unwrap() = false;
+        *io.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = false;
     }
     result
 }
@@ -126,7 +126,7 @@ fn save_config(state: State<'_, Launcher>, config: Config) -> Reply<()> {
 
 #[tauri::command]
 fn load_settings(state: State<'_, Launcher>, data_dir: PathBuf) -> Reply<Values> {
-    let _lock = state.settings_io.lock().unwrap();
+    let _lock = state.settings_io.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     reply(config::data_dir(&data_dir).and_then(|dir| settings::load(&dir)))
 }
 
@@ -143,7 +143,7 @@ fn load_bindings(
     game_dir: PathBuf,
     data_dir: PathBuf,
 ) -> Reply<bindings::BindingsPayload> {
-    let _lock = state.settings_io.lock().unwrap();
+    let _lock = state.settings_io.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let target = bindings::resolve_path(&bindings_path, &game_dir, &data_dir, &state.base);
     reply(bindings::load(&target))
 }
@@ -185,7 +185,7 @@ fn start_process(
         .operations
         .try_lock()
         .map_err(|_| "Runtime installation is in progress".to_owned())?;
-    let _settings = state.settings_io.lock().unwrap();
+    let _settings = state.settings_io.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     reply(state.runner.start(app, &state.base, config, kind, changes))
 }
 
@@ -341,7 +341,7 @@ fn import_saves(state: State<'_, Launcher>, source: PathBuf, data_dir: PathBuf) 
         .operations
         .try_lock()
         .map_err(|_| "Another launcher operation is in progress".to_owned())?;
-    let _settings = state.settings_io.lock().unwrap();
+    let _settings = state.settings_io.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if state.runner.busy() {
         return Err("Stop the current operation before importing saves.".into());
     }
@@ -473,7 +473,7 @@ fn show_window_error(error: &tauri::Error) {
     let message = window_error_message(&error.to_string(), tauri::webview_version().is_ok());
     // The webview failed to open, so there is no parent window or web UI to show this error.
     unsafe {
-        let _ = MessageBoxW(None, &HSTRING::from(message), w!("VODKA Launcher"), MB_OK | MB_ICONERROR);
+        let _ = MessageBoxW(None, &HSTRING::from(message), w!("VODKA Forked"), MB_OK | MB_ICONERROR);
     }
 }
 
@@ -582,7 +582,7 @@ fn main() {
             import_saves,
         ])
         .run(tauri::generate_context!())
-        .expect("LARP Launcher failed to start");
+        .expect("VODKA Forked launcher failed to start");
 }
 
 // Preserve existing installations without selecting a developer-specific drive

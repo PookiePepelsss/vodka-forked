@@ -313,7 +313,7 @@ foreach ($source in $sources) {
 
 $package = 'vodka-win64'
 $zipName = "$package.zip"
-$setupName = 'VODKA-Setup.exe'
+$setupName = 'VODKA-Forked-Setup.exe'
 $dist = Join-Path $repo 'dist'
 $release = Join-Path $dist $package
 $stage = Join-Path $dist ('.release-' + [guid]::NewGuid().ToString('N') + '.part')

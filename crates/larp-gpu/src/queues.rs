@@ -95,7 +95,7 @@ pub(crate) fn async_compute() -> bool {
                 _ => true,
             };
         if on {
-            tracing::info!("host queues: true async compute queue enabled (LARP_ASYNC_COMPUTE=1)");
+            tracing::info!("host queues: true async compute queue enabled (LARP_ASYNC_COMPUTE, on unless 0; the title submits to it only with 5 or fewer recording threads, LARP_SUBRENDER_WORKERS)");
         }
         on
     })

@@ -127,6 +127,7 @@ export interface UpdateProgress {
 export interface Hardware {
   gpu: string | null
   vendorId: number | null
+  deviceId?: number | null
   vramBytes: number | null
   logicalCores: number
   os: string
@@ -148,8 +149,11 @@ export interface LogLine {
   text: string
 }
 
+export type LogLevel = 'TRACE' | 'DEBUG' | 'INFO' | 'WARN' | 'ERR'
+
 export interface StoredLogLine extends LogLine {
   category: 'game' | 'shaders'
+  level?: LogLevel
   timestamp: string
 }
 

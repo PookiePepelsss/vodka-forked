@@ -233,9 +233,73 @@ fn with_host_or_pending(handle: u64, f: impl FnOnce(&host::HostHeap, u32)) {
 /// Makes the host descriptor for what the title wrote at `handle`, if it
 /// is in a shader-visible heap.
 fn mirror(handle: u64, by: host::By) {
+    if defers_mirror(matches!(by, host::By::Write), defer_table_mirrors(), crate::list::tables_rewriting()) {
+        DEFERRED_MIRRORS.with_borrow_mut(|deferred| deferred.push(handle));
+        return;
+    }
     with_host_or_pending(handle, |host, index| {
         let _ = host.mirror_by(index, handle, by);
     });
+}
+
+/// `LARP_DEFER_TABLE_MIRRORS=1` (opt-in, default off): while this thread
+/// rewrites a global table, the host slots of what it writes are made after
+/// the rewrite's locks are let go ([`flush_deferred_mirrors`]), not inside
+/// them. Making a slot can wait on the texture registry and the slot's own
+/// lock, which the submitting thread's streaming holds; every translator
+/// waiting on the table then waited for that too (7-11 ms, all at once). A
+/// draw that reads such a slot before it is made makes it itself (`By::Draw`).
+fn defer_table_mirrors() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_DEFER_TABLE_MIRRORS").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"));
+        tracing::info!(on, "descriptors: host slots of a table rewrite made after its locks (LARP_DEFER_TABLE_MIRRORS)");
+        on
+    })
+}
+
+/// Whether a mirror is deferred: the title's own write, the switch on, and
+/// this thread in a table rewrite.
+fn defers_mirror(by_write: bool, enabled: bool, rewriting: bool) -> bool {
+    by_write && enabled && rewriting
+}
+
+thread_local! {
+    /// The handles whose host slots this thread's rewrite deferred.
+    static DEFERRED_MIRRORS: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// After a rewrite let its tables' locks go (`crate::list::thin`'s
+/// `Rewriting`, still inside the title's bind): the deferred host slots are
+/// made, in the order they were written.
+pub(crate) fn flush_deferred_mirrors() {
+    let handles = DEFERRED_MIRRORS.with_borrow_mut(std::mem::take);
+    for handle in &handles {
+        with_host_or_pending(*handle, |host, index| {
+            let _ = host.mirror_by(index, *handle, host::By::Write);
+        });
+    }
+    // Keep the buffer's room for the next rewrite.
+    DEFERRED_MIRRORS.with_borrow_mut(|deferred| {
+        if deferred.is_empty() {
+            let mut handles = handles;
+            handles.clear();
+            *deferred = handles;
+        }
+    });
+}
+
+#[cfg(test)]
+mod deferred_mirror_tests {
+    use super::defers_mirror;
+
+    #[test]
+    fn only_the_titles_writes_in_a_rewrite_with_the_switch_on_are_deferred() {
+        assert!(defers_mirror(true, true, true));
+        assert!(!defers_mirror(true, false, true));
+        assert!(!defers_mirror(true, true, false));
+        assert!(!defers_mirror(false, true, true));
+    }
 }
 
 /// Makes the host slot for the record at `handle` now, inside a
@@ -1227,6 +1291,11 @@ fn write_words(handle: u64, i: u32, generation: u32, carried: Option<[u32; 5]>) 
     // A view made straight into a persistent table in a rewrite.
     crate::tablefill::will_write(handle, 1);
     write_words_in_table(handle, i, generation, carried);
+    // And counted, as `copy_simple`'s writes are: a table rewritten only by
+    // views made into it otherwise kept its count, and the bind fast path
+    // (`crate::draw`, `built.writes == writes`) served its old list.
+    // (Nothing outside a persistent table: `written` returns at once.)
+    crate::tablefill::written(handle, 32);
 }
 
 /// The caller already took the persistent table's rewrite lock, before
@@ -1920,7 +1989,8 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         for i in 0..u64::from(count) {
             mirror(dst + i * step, host::By::Write);
         }
-        // The only writes into the title's persistent tables.
+        // Copies into the title's persistent tables (views made into one are
+        // counted in `write_words`).
         if kind == VIEWS_KIND {
             crate::tablefill::written(dst, len);
         }

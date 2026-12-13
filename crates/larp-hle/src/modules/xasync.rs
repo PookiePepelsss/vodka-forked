@@ -385,15 +385,28 @@ impl Port {
 /// new one starts whenever more tasks wait than workers idle, so a callback
 /// that blocks on another never starves it. Workers stay for reuse.
 struct Pool {
-    /// Queued tasks and the number of idle workers.
-    state: Mutex<(VecDeque<ScheduledTask>, usize)>,
+    /// Queued tasks, the number of idle workers, and workers started that
+    /// have not yet taken the lock (they will take a task when they do).
+    state: Mutex<(VecDeque<ScheduledTask>, usize, usize)>,
     ready: Condvar,
 }
 
 static POOL: Pool = Pool {
-    state: Mutex::new((VecDeque::new(), 0)),
+    state: Mutex::new((VecDeque::new(), 0, 0)),
     ready: Condvar::new(),
 };
+
+/// Idle workers the pool keeps however long they wait.
+const POOL_WARM: usize = 4;
+/// How long a worker past [`POOL_WARM`] waits idle before it ends.
+const POOL_IDLE_EXIT: Duration = Duration::from_secs(30);
+
+/// Whether a submit must start a worker: more tasks wait than idle workers
+/// and workers already starting can take. (Counting only idle ones started
+/// a thread for nearly every task of a burst while the first were starting.)
+fn needs_worker(queued: usize, idle: usize, starting: usize) -> bool {
+    queued >= idle + starting
+}
 
 impl Pool {
     fn submit(&'static self, task: ScheduledTask) -> Result<(), ScheduledTask> {
@@ -401,7 +414,7 @@ impl Pool {
         if task.is_canceled() {
             return Err(task);
         }
-        if state.0.len() >= state.1 {
+        if needs_worker(state.0.len(), state.1, state.2) {
             // Refuse before enqueueing on launch failure. A completion can
             // still use complete_call's inline fallback.
             let worker = std::thread::Builder::new().spawn(move || {
@@ -412,6 +425,7 @@ impl Pool {
             if worker.is_err() {
                 return Err(task);
             }
+            state.2 += 1;
         } else {
             self.ready.notify_one();
         }
@@ -426,10 +440,20 @@ impl Pool {
 
     fn work(&self) {
         let mut state = lock(&self.state);
+        // Started: from here this worker is counted idle or busy, not starting.
+        state.2 = state.2.saturating_sub(1);
         loop {
             while state.0.is_empty() {
                 state.1 += 1;
-                state = self.ready.wait(state).unwrap_or_else(|e| e.into_inner());
+                let (next, waited) =
+                    self.ready.wait_timeout(state, POOL_IDLE_EXIT).unwrap_or_else(|e| e.into_inner());
+                state = next;
+                // A burst's surplus: past the warm ones, a worker idle this
+                // long ends (workers were kept for the rest of the run).
+                if waited.timed_out() && state.0.is_empty() && state.1 > POOL_WARM {
+                    state.1 -= 1;
+                    return;
+                }
                 state.1 -= 1;
             }
             let task = state.0.pop_front();
@@ -527,15 +551,43 @@ static DELAYS: LazyLock<(Mutex<Delays<Delayed>>, Condvar)> = LazyLock::new(Defau
 /// One thread waits for every delayed task (a thread was started per delayed
 /// submission, each also bound and set up as a title thread).
 fn schedule_delayed(deadline: Instant, item: Delayed) {
-    static STARTED: std::sync::Once = std::sync::Once::new();
-    STARTED.call_once(|| {
-        if let Err(e) = std::thread::Builder::new().name("larp-xtask-delay".into()).spawn(delay_thread) {
-            tracing::error!(error = %e, "xtaskqueue: the delay thread did not start");
+    static STARTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let running = *STARTED.get_or_init(|| {
+        match std::thread::Builder::new().name("larp-xtask-delay".into()).spawn(delay_thread) {
+            Ok(_) => true,
+            Err(e) => {
+                tracing::error!(error = %e, "xtaskqueue: the delay thread did not start; delayed tasks get a thread each");
+                false
+            }
         }
     });
+    if !running {
+        // As before the shared delay thread: this task waits on a thread of
+        // its own, so it is still delivered (and its work released).
+        let spawned = std::thread::Builder::new().spawn(move || {
+            super::placement::title_thread();
+            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            deliver_delayed(item);
+        });
+        if let Err(e) = spawned {
+            tracing::error!(error = %e, "xtaskqueue: a delayed task could not wait; delivered now");
+        }
+        return;
+    }
     let (delays, ready) = &*DELAYS;
     lock(delays).push(deadline, item);
     ready.notify_one();
+}
+
+/// A delayed task whose time came (or whose queue ended): delivered, or run
+/// canceled. Runs the title's callbacks (an immediate port's task, the
+/// monitors), so the delay thread hands it to the pool instead of running it.
+fn deliver_delayed(d: Delayed) {
+    if d.queue.is_terminated() {
+        d.task.run(true);
+    } else if let Err(task) = d.queue.deliver(d.port, d.task) {
+        task.run(true);
+    }
 }
 
 /// Tells the delay thread to look for terminated queues now.
@@ -553,15 +605,10 @@ fn delay_thread() {
         let due = waiting.take_due(Instant::now());
         if !ended.is_empty() || !due.is_empty() {
             drop(waiting);
-            for d in ended {
-                d.task.run(true);
-            }
-            for d in due {
-                if d.queue.is_terminated() {
-                    d.task.run(true);
-                } else if let Err(task) = d.queue.deliver(d.port, d.task) {
-                    task.run(true);
-                }
+            // Off this thread: a title callback that blocks (on another
+            // delayed task, say) must not hold up every queue's delays.
+            for d in ended.into_iter().chain(due) {
+                background_or_inline(Box::new(move || deliver_delayed(d)));
             }
             waiting = lock(delays);
             continue;
@@ -1650,6 +1697,33 @@ static VTABLE: Methods<31> = Methods([
 mod tests {
     use super::*;
     use std::sync::Barrier;
+
+    #[test]
+    fn a_burst_starts_one_worker_per_task_not_yet_covered() {
+        // 3 tasks queued, nobody idle, 3 starting: no fourth start.
+        assert!(!needs_worker(3, 0, 4));
+        assert!(needs_worker(3, 0, 3));
+        assert!(!needs_worker(0, 1, 0));
+        assert!(needs_worker(1, 1, 0));
+        // Simulated burst of 50 submits with no worker started yet: each
+        // submit sees the earlier ones' starts and starts at most one more.
+        let (mut queued, mut starting) = (0usize, 0usize);
+        for _ in 0..50 {
+            if needs_worker(queued, 0, starting) {
+                starting += 1;
+            }
+            queued += 1;
+        }
+        assert_eq!(starting, 50);
+        let (mut queued, idle, mut starting) = (0usize, 10usize, 0usize);
+        for _ in 0..5 {
+            if needs_worker(queued, idle, starting) {
+                starting += 1;
+            }
+            queued += 1;
+        }
+        assert_eq!(starting, 0, "idle workers take a small burst");
+    }
 
     #[test]
     fn delays_come_due_in_deadline_then_submission_order() {

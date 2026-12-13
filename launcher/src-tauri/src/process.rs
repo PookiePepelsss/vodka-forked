@@ -350,6 +350,20 @@ fn is_managed_larp_env(upper_name: &str) -> bool {
 
 const NATIVE_MODS_OVERRIDE: &str = "LARP_NO_MODS";
 
+/// XeSS frame generation's multiplier for `LARP_XESS_FG`, from saved
+/// settings: only with `frame_generator = xess` and a 2x-4x choice.
+fn xess_fg_mult(settings: &Values) -> Option<&'static str> {
+    if settings.get("frame_generator").map(String::as_str) != Some("xess") {
+        return None;
+    }
+    match settings.get("frame_generation").map(String::as_str) {
+        Some("2x") => Some("2"),
+        Some("3x") => Some("3"),
+        Some("4x") => Some("4"),
+        _ => None,
+    }
+}
+
 fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> {
     let paths = &config.paths;
     ensure!(
@@ -465,20 +479,7 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
 
     let launch = &config.launch;
     let saved_settings = crate::settings::load(&paths.data_dir).unwrap_or_default();
-    let xess_fg_mult = if saved_settings
-        .get("frame_generator")
-        .map(String::as_str)
-        == Some("xess")
-    {
-        match saved_settings.get("frame_generation").map(String::as_str) {
-            Some("2x") => Some("2"),
-            Some("3x") => Some("3"),
-            Some("4x") => Some("4"),
-            _ => None,
-        }
-    } else {
-        None
-    };
+    let xess_fg_mult = xess_fg_mult(&saved_settings);
     if let Some(mult) = xess_fg_mult {
         child.env("LARP_XESS_FG", mult);
     } else if let Some(mfg) =
@@ -715,6 +716,20 @@ fn packs_breakpoint(header: &str) -> bool {
         .is_some_and(|hash| hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+/// The loader emits this exact stderr line only for a trapping import.
+fn trapped_import(line: &str) -> Option<&str> {
+    let import = line
+        .strip_prefix("larp: unimplemented import ")?
+        .strip_suffix(" called")?;
+    let (dll, symbol) = import.split_once('!')?;
+    (!dll.is_empty()
+        && !symbol.is_empty()
+        && import.len() <= 240
+        && import.bytes().all(|b| b.is_ascii_graphic())
+        && !symbol.contains('!'))
+    .then_some(import)
+}
+
 #[derive(Default)]
 struct Diagnostics {
     /// The most recent Rust panic. Earlier panics may have been caught.
@@ -735,7 +750,10 @@ impl Diagnostics {
             self.panic = Some(line.text[at..].trim().to_owned());
         }
         let trimmed = lower.trim();
-        if trimmed.starts_with("larp: unhandled exception ")
+        if line.source == "stderr" && trapped_import(line.text.trim()).is_some() {
+            self.fault.clear();
+            self.fault.push(line.text.trim().to_owned());
+        } else if trimmed.starts_with("larp: unhandled exception ")
             || trimmed.starts_with("larp: host gpu failure:")
             || trimmed.starts_with("larp: windows commit limit reached")
             || trimmed.starts_with("llvm error: out of memory")
@@ -915,11 +933,11 @@ impl Output {
 
 impl Runner {
     pub fn busy(&self) -> bool {
-        self.active.lock().unwrap().kind.is_some()
+        self.active.lock().unwrap_or_else(std::sync::PoisonError::into_inner).kind.is_some()
     }
 
     pub fn stop(&self) -> Result<()> {
-        let mut active = self.active.lock().unwrap();
+        let mut active = self.active.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if active.kind.is_some() {
             active.cancelled = true;
             if let Some(child) = active.child.as_mut()
@@ -939,7 +957,7 @@ impl Runner {
         kind: Kind,
         changes: Values,
     ) -> Result<()> {
-        let mut active = self.active.lock().unwrap();
+        let mut active = self.active.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         ensure!(active.kind.is_none(), "An operation is already running");
         config.validate()?;
         let root = runtime_dir(&config.paths.larp_exe)?;
@@ -953,10 +971,13 @@ impl Runner {
             config.launch.dlss_int8 = "off".into();
             config.launch.dlss_preset = DEFAULT.into();
         }
-        let first = prepare_command(&config, &root, kind)?;
+        // The UI's changes first: the command reads the saved settings
+        // (frame generation decides `LARP_XESS_FG` and the unlocker), and
+        // read before the save it launched with the previous choice.
         if kind == Kind::Play {
             settings::save(&config.paths.data_dir, &changes)?;
         }
+        let first = prepare_command(&config, &root, kind)?;
         let logs = base.join("logs");
         fs::create_dir_all(&logs)?;
         let log = OpenOptions::new()
@@ -998,7 +1019,7 @@ impl Runner {
                     let _ = window.set_focus();
                 }
             }
-            let mut active = runner.active.lock().unwrap();
+            let mut active = runner.active.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             output.status.active = false;
             output.status.cancelled = active.cancelled;
             let message = if active.cancelled {
@@ -1093,7 +1114,7 @@ impl Runner {
         let report = self.execute(first, output, kind == Kind::Play && config.launch.auto_minimize)?;
         if kind == Kind::Profile
             && report.exit.code() == Some(2)
-            && !self.active.lock().unwrap().cancelled
+            && !self.active.lock().unwrap_or_else(std::sync::PoisonError::into_inner).cancelled
         {
             output.message("Applying NVIDIA shader profile (UAC prompt)…");
             if run_nvprofile_elevated(&config.paths.larp_exe, root) {
@@ -1105,7 +1126,7 @@ impl Runner {
         if kind == Kind::Shaders
             && !report.exit.success()
             && report.unknown_prepare
-            && !self.active.lock().unwrap().cancelled
+            && !self.active.lock().unwrap_or_else(std::sync::PoisonError::into_inner).cancelled
         {
             ensure!(
                 config.launch.prepare_mode != "balanced",
@@ -1128,7 +1149,7 @@ impl Runner {
     }
 
     fn execute(&self, mut command: Command, output: &mut Output, minimize_window: bool) -> Result<RunReport> {
-        let mut active = self.active.lock().unwrap();
+        let mut active = self.active.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         ensure!(!active.cancelled, "Operation canceled");
         let started = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1220,7 +1241,7 @@ impl Runner {
                 thread::sleep(Duration::from_millis(60));
             }
         }
-        self.active.lock().unwrap().child = None;
+        self.active.lock().unwrap_or_else(std::sync::PoisonError::into_inner).child = None;
         Ok(RunReport {
             exit: exit.unwrap(),
             pid,
@@ -1344,6 +1365,17 @@ fn diagnose_run(kind: Kind, code: Option<i32>, panic: Option<&str>, crash_tail: 
                 .any(|code| lower.contains(code))
         {
             return format!("{} stopped after a reported GPU failure (exit 0x{hex:08X}). Check launcher.log for the device error.", kind.label());
+        }
+        if kind == Kind::Play && hex == 0xC000_0409 {
+            if let Some(import) = crash_tail
+                .lines()
+                .rev()
+                .find_map(|line| trapped_import(line.trim()))
+            {
+                return format!(
+                    "Play stopped after calling an unresolved import (0xC0000409): {import}. Check launcher.log for details (Console → Open Logs Folder)."
+                );
+            }
         }
         if let Some(panic) = panic {
             return diagnose_panic(kind, code, panic);
@@ -1475,6 +1507,17 @@ fn cpp_specific_hint(lower: &str) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn xess_frame_generation_follows_the_saved_choice() {
+        let values = |pairs: &[(&str, &str)]| -> Values {
+            pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+        };
+        assert_eq!(super::xess_fg_mult(&values(&[("frame_generator", "xess"), ("frame_generation", "3x")])), Some("3"));
+        assert_eq!(super::xess_fg_mult(&values(&[("frame_generator", "dlss"), ("frame_generation", "3x")])), None);
+        assert_eq!(super::xess_fg_mult(&values(&[("frame_generator", "xess"), ("frame_generation", "off")])), None);
+        assert_eq!(super::xess_fg_mult(&values(&[])), None);
+    }
+
     use super::*;
 
     const HOST: &str = "2026-12-12T10:41:33.655710Z ERROR larp_gpu::host: host device: no D3D12 device; command lists will not run error=Fehler (0x887E0003)";
@@ -1867,6 +1910,43 @@ mod tests {
         ] {
             assert!(!text.contains("internal VODKA error") && !text.contains("VRAM"), "{text}");
         }
+    }
+
+    #[test]
+    fn fast_fail_reports_the_trapping_import_from_this_run() {
+        let code = Some(0xC000_0409_u32 as i32);
+        let trap = "larp: unimplemented import libHttpClient.GDK.dll!HCInitialize called";
+        let d = diagnostics(&["panicked at mips.rs:42", trap]);
+        let message = diagnose_run(Kind::Play, code, d.panic.as_deref(), &d.fault.join("\n"));
+        assert!(message.contains("unresolved import (0xC0000409): libHttpClient.GDK.dll!HCInitialize"));
+        assert!(!message.contains("internal VODKA error"));
+
+        // stdout, a non-trapping warning, and malformed or quoted lines
+        // cannot turn a generic fast-fail into an import diagnosis.
+        let mut stdout = Diagnostics::default();
+        stdout.observe(
+            &Line {
+                source: "stdout",
+                text: trap.into(),
+            },
+            &trap.to_ascii_lowercase(),
+        );
+        assert!(stdout.fault.is_empty());
+        for line in [
+            "WARN larp_loader::thunks: unimplemented import: called, returning 0 dll=x.dll symbol=f",
+            "title said: larp: unimplemented import x.dll!f called",
+            "larp: unimplemented import x.dll! called",
+        ] {
+            let d = diagnostics(&[line]);
+            assert!(d.fault.is_empty(), "{line}");
+            assert!(diagnose_run(Kind::Play, code, None, line).contains("This code alone"));
+        }
+
+        let later_fault = "larp: unhandled exception 0xc0000409 at other.dll+0x1234";
+        let d = diagnostics(&[trap, later_fault]);
+        assert!(diagnose_run(Kind::Play, code, None, &d.fault.join("\n")).contains("This code alone"));
+        assert!(!diagnose_run(Kind::Shaders, code, None, trap).contains("HCInitialize"));
+        assert!(!diagnose_run(Kind::Play, Some(101), None, trap).contains("HCInitialize"));
     }
 
     #[test]

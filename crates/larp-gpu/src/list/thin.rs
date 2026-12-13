@@ -1382,6 +1382,8 @@ thread_local! {
     /// threads of ours, whatever [`adapt`] says), the tables it has locked,
     /// and their locks.
     static REWRITING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// When this rewrite took its first table's locks.
+    static FIRST_LOCKED: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
     static LOCKED: std::cell::Cell<u128> = const { std::cell::Cell::new(0) };
     static HELD: std::cell::RefCell<Vec<std::sync::RwLockWriteGuard<'static, ()>>> =
         const { std::cell::RefCell::new(Vec::new()) };
@@ -1400,9 +1402,10 @@ impl Rewriting {
 
 impl Drop for Rewriting {
     fn drop(&mut self) {
-        // Held only if a table was written (its locks taken).
+        // Held only if a table was written (its locks taken), and from the
+        // first table's locks on, not from the rewrite's start.
         if LOCKED.get() != 0 {
-            let us = self.1.elapsed().as_micros() as u64;
+            let us = FIRST_LOCKED.take().unwrap_or(self.1).elapsed().as_micros() as u64;
             TABLE_LOCKS[2].fetch_add(1, Relaxed);
             TABLE_LOCKS[3].fetch_add(us, Relaxed);
             TABLE_LOCKS[4].fetch_max(us, Relaxed);
@@ -1410,6 +1413,9 @@ impl Drop for Rewriting {
         REWRITING.set(false);
         LOCKED.set(0);
         HELD.with_borrow_mut(Vec::clear);
+        // The locks are gone: the host slots the rewrite deferred are made
+        // now (`LARP_DEFER_TABLE_MIRRORS`), before the title's bind returns.
+        crate::descriptor::flush_deferred_mirrors();
     }
 }
 
@@ -1447,6 +1453,9 @@ pub(crate) fn table_writing(i: u32) {
         held.reserve(shards.len());
         held.extend(shards.iter().map(|s| s.0.write().unwrap_or_else(|e| e.into_inner())));
     });
+    if LOCKED.get() == 0 {
+        FIRST_LOCKED.set(Some(std::time::Instant::now()));
+    }
     LOCKED.set(LOCKED.get() | 1 << table);
 }
 

@@ -152,30 +152,38 @@ fn of(place: Place) -> Zone {
 pub(crate) struct Opened {
     zone: Option<Zone>,
     outer: Option<Zone>,
+    /// A submission's guard: ends the stage timing ([`time_stage`]) when it
+    /// goes, so the time until the next submission is no stage's.
+    submission: bool,
 }
 
 /// In `place` until the guard goes.
 pub(crate) fn enter(place: Place) -> Opened {
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, submission: false };
     }
     let zone = of(place);
     let outer = STAGE.with(|s| s.take());
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, submission: false }
 }
 
 /// `Host::submit` until the guard goes: its first stage is the lock.
 pub(crate) fn submission() -> Opened {
+    // Its first stage is the wait for the submission lock.
+    time_stage(Place::Lock);
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, submission: true };
     }
     let zone = larp_tracy::zone!("submission");
     let outer = STAGE.with(|s| s.replace(Some(of(Place::Lock))));
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, submission: true }
 }
 
 impl Drop for Opened {
     fn drop(&mut self) {
+        if self.submission {
+            end_stage();
+        }
         if !larp_tracy::ON {
             return;
         }
@@ -250,6 +258,13 @@ fn time_stage(place: Place) {
         PREP_US[slot].fetch_add(now.saturating_duration_since(began).as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
     }
     TIMED_AT.set(timed_slot(place).map(|slot| (slot, now)));
+}
+
+/// The timed stage open on this thread, if any, ends now.
+fn end_stage() {
+    if let Some((slot, began)) = TIMED_AT.take() {
+        PREP_US[slot].fetch_add(began.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// The submission stages' microseconds since the last call, taken (every

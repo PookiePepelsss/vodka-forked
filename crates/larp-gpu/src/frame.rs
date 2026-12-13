@@ -120,8 +120,10 @@ pub fn apply_live_fps(fps: Option<u32>) {
     };
     let us = (1_000_000u64 + u64::from(fps) / 2) / u64::from(fps);
     let until = FRAME.load(Ordering::Relaxed).saturating_add(4);
-    LIVE_OVERRIDE_US.store(us, Ordering::Relaxed);
-    LIVE_OVERRIDE_UNTIL.store(until, Ordering::Release);
+    // The window first, the value last: a reader that sees the new value
+    // also sees its window (Release/Acquire on the value).
+    LIVE_OVERRIDE_UNTIL.store(until, Ordering::Relaxed);
+    LIVE_OVERRIDE_US.store(us, Ordering::Release);
     let interval = Duration::from_micros(us);
     tracing::info!(fps, ?interval, "frame interval: applied live frame_rate setting");
     set_clock_interval(interval);
@@ -142,12 +144,14 @@ fn set_clock_interval(interval: Duration) {
 }
 
 fn effective_interval_us(asked_us: u32) -> Duration {
-    let override_us = LIVE_OVERRIDE_US.load(Ordering::Relaxed);
-    if override_us != 0 && FRAME.load(Ordering::Relaxed) <= LIVE_OVERRIDE_UNTIL.load(Ordering::Acquire) {
+    let override_us = LIVE_OVERRIDE_US.load(Ordering::Acquire);
+    if override_us != 0 && FRAME.load(Ordering::Relaxed) <= LIVE_OVERRIDE_UNTIL.load(Ordering::Relaxed) {
         return Duration::from_micros(override_us);
     }
     if override_us != 0 {
-        LIVE_OVERRIDE_US.store(0, Ordering::Relaxed);
+        // Cleared only if no newer override was set meanwhile (#219: a
+        // fresh override wiped here brought back the one-change lag).
+        let _ = LIVE_OVERRIDE_US.compare_exchange(override_us, 0, Ordering::Relaxed, Ordering::Relaxed);
     }
     match asked_us {
         16_667 if FORTY_FPS.load(Ordering::Relaxed) => Duration::from_micros(25_000),

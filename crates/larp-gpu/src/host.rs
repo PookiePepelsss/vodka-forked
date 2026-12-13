@@ -15171,6 +15171,8 @@ fn hitch_copy_samples_straddle_the_second_counter_reset() {
 struct Meter {
     since: std::time::Instant,
     frames: u32,
+    /// Submit-ahead statistics accumulate across all seconds in a report.
+    submit_frames: u64,
     #[cfg(feature = "diagnostics")]
     copy_stats_frames: u64,
     drawn: u64,
@@ -15193,6 +15195,7 @@ impl Meter {
         Meter {
             since: now,
             frames: 0,
+            submit_frames: 0,
             #[cfg(feature = "diagnostics")]
             copy_stats_frames: 0,
             drawn: crate::draw::drawn(),
@@ -15307,6 +15310,7 @@ impl Meter {
         }
         let drawn = crate::draw::drawn();
         let frames = f64::from(self.frames);
+        self.submit_frames += u64::from(self.frames);
         let fps = frames / elapsed.as_secs_f64();
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
         let draws = (drawn - self.drawn) as f64 / frames;
@@ -15492,7 +15496,7 @@ impl Meter {
                 );
             }
             self.intervals_line();
-            crate::submitahead::line(frames);
+            crate::submitahead::line(std::mem::take(&mut self.submit_frames) as f64);
             crate::reflex::line();
             #[cfg(feature = "diagnostics")]
             crate::descriptor::makings_line();
@@ -16057,7 +16061,13 @@ impl Host {
                 });
                 match waitable {
                     Ok(handle) if !handle.is_invalid() => {
-                        LATENCY_WAIT.store(handle.0 as usize, Ordering::Relaxed);
+                        // A swap chain made again: the old one's object is
+                        // closed (it is never signalled again).
+                        let old = LATENCY_WAIT.swap(handle.0 as usize, Ordering::Relaxed);
+                        if old > 1 {
+                            // SAFETY: a waitable object this code stored and owns.
+                            let _ = windows::Win32::Foundation::CloseHandle(HANDLE(old as *mut _));
+                        }
                         tracing::info!(most, "swap chain: frame-latency waitable object in use (LARP_LATENCY_WAIT)");
                     }
                     other => {

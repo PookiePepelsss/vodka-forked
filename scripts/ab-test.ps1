@@ -2,6 +2,7 @@
 #
 #   1. Build once:       cargo build --release --locked -p larp --features lean
 #   2. Run a config:     .\scripts\ab-test.ps1 -Game 'F:\Games\Title\game_scarlett_master.exe' -Config baseline
+#      (add -InstallDir 'C:\path\to\vodka-win64' to run an installed VODKA folder)
 #      Play the SAME route each time (load the same save, ~3 minutes: walk, then drive
 #      through the city), then quit from the game's menu.
 #   3. Repeat step 2 for every config you want (see -List).
@@ -22,7 +23,9 @@ param(
     [ValidateSet('series-s', 'series-x')]
     [string]$Console = 'series-x',
     [Parameter(ParameterSetName = 'Run')]
-    [string]$Exe = '',
+    # The VODKA folder to run (its vodka.exe, runtimes and shader-replace);
+    # default: this checkout's target\\release.
+    [string]$InstallDir = '',
     [Parameter(ParameterSetName = 'Summary', Mandatory)]
     [switch]$Summary,
     [Parameter(ParameterSetName = 'List', Mandatory)]
@@ -30,7 +33,6 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-if (-not $Exe) { $Exe = Join-Path $PSScriptRoot '..\target\release\vodka.exe' }
 $logDir = Join-Path $PSScriptRoot '..\ab-logs'
 
 # Each config is the environment on top of the defaults. Order = suggested test order.
@@ -46,6 +48,12 @@ $configs = [ordered]@{
     'swap3'         = @{ LARP_SWAP_BUFFERS = '3' }
     # Fast-trace BLASes the game never compacts nor updates (watch RT shadows for holes).
     'rt-safe'       = @{ LARP_RT_FAST_TRACE = 'safe' }
+    # Game's async compute (the layer turns it off above 5 recording threads).
+    'async5'        = @{ LARP_SUBRENDER_WORKERS = '5' }
+    # Table rewrite: host slots made after its locks (aims at the 7-11 ms list waits).
+    'defer-mirrors' = @{ LARP_DEFER_TABLE_MIRRORS = '1' }
+    # The remaining heap copies through the graphics-queue scatter.
+    'scatter'       = @{ LARP_HEAP_SCATTER = '1'; LARP_HEAP_SCATTER_MIN = '16' }
     # Risky (aliasing hazard): watch for corruption.
     'no-setup-xq'   = @{ LARP_SETUP_CROSS_QUEUE = '0' }
     # Everything that looked good together (edit after the single runs).
@@ -97,30 +105,28 @@ if ($Summary) {
 }
 
 if (-not $configs.Contains($Config)) { throw "Unknown config '$Config'. Use -List." }
-$Exe = [IO.Path]::GetFullPath($Exe)
-if (-not (Test-Path -LiteralPath $Exe)) { throw "No vodka.exe at $Exe. Build first: cargo build --release --locked -p larp --features lean" }
 if (-not (Test-Path -LiteralPath $Game)) { throw "No game executable at $Game." }
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $out = Join-Path $logDir "$Config-$stamp.log"
-$err = Join-Path $logDir "$Config-$stamp.err.log"
 
-# The run's environment: the config's switches, plus the same reporting in every run.
+# The config's switches plus the same reporting in every run, as NAME=value.
 $set = @{ LARP_HITCH_MS = '50'; LARP_FRAME_RATE = '60' } + $configs[$Config]
-$saved = @{}
-foreach ($k in $set.Keys) { $saved[$k] = [Environment]::GetEnvironmentVariable($k, 'Process') }
-try {
-    foreach ($k in $set.Keys) { [Environment]::SetEnvironmentVariable($k, $set[$k], 'Process') }
-    Write-Host "Config '$Config': $((($set.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ' '))"
-    Write-Host "Play the route, then quit from the game's menu. Log: $out"
-    $p = Start-Process -FilePath $Exe -ArgumentList @('run', "`"$Game`"", '--execute', '--console', $Console) `
-        -RedirectStandardOutput $out -RedirectStandardError $err -PassThru -Wait -NoNewWindow
-    # One file per run: the error stream (where the log lines go) after the output.
-    if (Test-Path -LiteralPath $err) {
-        Add-Content -LiteralPath $out -Value (Get-Content -LiteralPath $err -Raw)
-        Remove-Item -LiteralPath $err
-    }
-    Write-Host "Exit code $($p.ExitCode). Saved $out"
-} finally {
-    foreach ($k in $saved.Keys) { [Environment]::SetEnvironmentVariable($k, $saved[$k], 'Process') }
+$pairs = @($set.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" })
+Write-Host "Config '$Config': $($pairs -join ' ')"
+Write-Host "Play the route, then quit from the game's menu. Log: $out"
+# Through play.ps1: it points the game at the launcher's saves and shader
+# cache (a run without them starts from an empty save folder).
+$play = @{ Game = $Game; Console = $Console; Set = $pairs }
+if ($InstallDir) { $play.InstallDir = $InstallDir }
+$before = Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot '..\logs') -Filter 'play-*.log' -ErrorAction SilentlyContinue |
+    Sort-Object LastWriteTime | Select-Object -Last 1
+& (Join-Path $PSScriptRoot 'play.ps1') @play
+$after = Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot '..\logs') -Filter 'play-*.log' -ErrorAction SilentlyContinue |
+    Sort-Object LastWriteTime | Select-Object -Last 1
+if ($after -and (-not $before -or $after.FullName -ne $before.FullName)) {
+    Copy-Item -LiteralPath $after.FullName -Destination $out
+    Write-Host "Saved $out"
+} else {
+    Write-Warning 'No new play log was written.'
 }
