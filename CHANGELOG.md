@@ -1,6 +1,24 @@
 # Changelog
 
-## Unreleased
+## 0.7.1 - VODKA Forked: performance work and upstream ports
+
+First release of VODKA Forked, an unofficial fork of skuza's VODKA (GPL-3.0). Not affiliated with or endorsed by skuza.
+
+### Fork: performance
+- Fed heap stripes 64 KiB to 4 KiB: about 90 % of heap writes land in place instead of about 60 %, fewer copy-queue stalls and about 2 ms less CPU preparation a frame on the test PC.
+- Translator threads on the fast cores of hybrid CPUs, spill translators on efficiency cores for draw bursts, largest lists translated first: long frames that waited for lists fell by about 70 %.
+- Small buffer uploads on the graphics queue (`LARP_SMALL_ON_GRAPHICS=0` restores the copy queue).
+- Repeated full barriers merged; frame limiter spins 0.5 ms instead of 1.5 ms; pipeline compiles in the world use every efficiency core; card copy budget follows VRAM; the NVIDIA shader cache is no longer trimmed on PCs with 24 GB or more.
+- Submit-ahead, heap direct and object direct on by default; the frame-rate cap defaults to 30 when left at default.
+- Opt-in: `LARP_FENCE_WAIT_EARLY`, `LARP_SWAP_BUFFERS`, `LARP_LATENCY_WAIT`, `LARP_RT_FAST_TRACE=safe`, `LARP_HEAP_SCATTER`/`LARP_HEAP_SCATTER_MIN`, `LARP_SETUP_CROSS_QUEUE=0`.
+- More in the log: `perf:` lines, `prep_top=` in hitch lines, slow translated calls (`LARP_THIN_TRACE_MS`), global table lock waits.
+- Measured on one PC at 1440p: about +20 % median frame rate and +18 % 1 % lows over a v0.7.0 build, with fewer hitches.
+
+### Fork: launcher
+- Renamed VODKA Forked, keeps its own data folder, and updates from github.com/PookiePepelsss/vodka-forked releases.
+
+### Fork: merged upstream pull requests
+- #1285, #1324, #1329, #1330, #1426, #1441, #1453 and #1444 (which ports the PRs listed below). Each is its author's work.
 
 ### Shadows, water and speed (not confirmed in game)
 - Square and grainy blocks in ray-traced and sun shadows on NVIDIA (PR #1241, #1246, #1225; `LARP_FMA_SPLIT=0` restores the old multiply-adds).
