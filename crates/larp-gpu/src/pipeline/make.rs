@@ -1331,7 +1331,23 @@ fn until_made(p: &Pending, left: Duration) {
 
 /// The key of the quad mask variant of the pipeline with `key`.
 fn quad_key(key: &str) -> String {
-    blake3::hash(format!("{key} quad mask").as_bytes()).to_hex()[..32].to_owned()
+    with_quad_key(key, str::to_owned)
+}
+
+// History probes only need the key until the lookup returns. Keep both
+// the usual 32-byte base plus suffix and the hex digest on the stack.
+fn with_quad_key<T>(key: &str, use_key: impl FnOnce(&str) -> T) -> T {
+    const SUFFIX: &[u8] = b" quad mask";
+    let hash = if key.len() <= 32 {
+        let mut input = [0; 32 + SUFFIX.len()];
+        let len = key.len() + SUFFIX.len();
+        input[..key.len()].copy_from_slice(key.as_bytes());
+        input[key.len()..len].copy_from_slice(SUFFIX);
+        blake3::hash(&input[..len])
+    } else {
+        blake3::Hasher::new().update(key.as_bytes()).update(SUFFIX).finalize()
+    };
+    use_key(&hash.to_hex()[..32])
 }
 
 /// Title pipelines by key: the title's creation of one the list named

@@ -1104,6 +1104,69 @@ thread_local! {
     static LOOPS_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`gone_on`].
     static GONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_plain_skips_kept`].
+    static KEEP_PLAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with [`without_skips`] keeping the skips whose region is plain
+/// ([`plain_region`]): lane-local work only, nothing that reads or meets another lane or
+/// wave. Such a branch stays a per-lane branch, and a host wave with no lane left skips the
+/// region as the console's wave does, instead of walking all of it to throw the results
+/// away. Exact: what a wave with no lane left would do there is masked out either way, and
+/// the scalars the join sees are checked as for any skip left out. The setting before is
+/// back when `f` returns or unwinds.
+pub(crate) fn with_plain_skips_kept<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            KEEP_PLAIN.set(self.0);
+        }
+    }
+    let _restore = Restore(KEEP_PLAIN.replace(true));
+    f()
+}
+
+/// Whether the blocks of `inside` hold only lane-local work: no lane read or write, no wave
+/// mask used as data, no LDS access, no barrier and no cross-lane modifier. Where any of
+/// those stands, the two host waves of a console wave may have to meet in the region, and
+/// its skip is left out as before.
+fn plain_region(p: &Program, inside: &[bool]) -> bool {
+    use crate::gfx10::{Fields, Operand};
+    const LANE_STATE: [u8; 2] = [EXEC, EXEC + 1];
+    p.blocks.iter().zip(inside).filter(|(_, i)| **i).all(|(block, _)| {
+        block.insts.iter().all(|inst| {
+            let name = inst.name();
+            let crosses = name.starts_with("ds_")
+                || name.starts_with("s_barrier")
+                || name.starts_with("s_bcnt")
+                || name.starts_with("s_ff")
+                || name.starts_with("s_flbit")
+                || name.starts_with("s_bitcmp")
+                || name.starts_with("s_quadmask")
+                || name.starts_with("s_wqm")
+                || name.starts_with("s_sendmsg")
+                || name.starts_with("s_cbranch_vcc")
+                || name.starts_with("v_mbcnt")
+                || name.starts_with("v_cmpx")
+                || name.starts_with("v_interp")
+                || name.starts_with("v_movrel")
+                || name.contains("lane")
+                || matches!(name, "v_swap_b32" | "v_swaprel_b32");
+            let modified = match &inst.fields {
+                Fields::Valu(v) => {
+                    v.dpp.is_some()
+                        || v.sdwa.is_some()
+                        || v.src.iter().any(|o| match *o {
+                            Operand::Scalar { code, .. } => LANE_STATE.contains(&code),
+                            Operand::Const(251 | 252 | 254) => true,
+                            _ => false,
+                        })
+                }
+                _ => false,
+            };
+            !crosses && !modified
+        })
+    })
 }
 
 pub(crate) fn stall_guard_off() -> bool {
@@ -1695,6 +1758,9 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
             return None;
         }
         if stalls(b, target, first, &inside) {
+            return None;
+        }
+        if KEEP_PLAIN.get() && plain_region(p, &inside) {
             return None;
         }
         Some(inside)

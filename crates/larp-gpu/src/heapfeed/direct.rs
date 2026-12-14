@@ -1,4 +1,5 @@
-//! `LARP_HEAP_DIRECT=1` (opt-in, default off; LarpCity #5707, after Nipeno's
+//! `LARP_HEAP_DIRECT` (auto-on by default on hosts with `GPU_UPLOAD` heaps,
+//! `LARP_HEAP_DIRECT=0` disables; LarpCity #5707, after Nipeno's
 //! `RicerBoy/DropItLikeItsHot#289` design): the fed heap's card buffer in
 //! card memory the CPU maps (GPU_UPLOAD, `Shadow::fed_copy`), and an
 //! announcement written into it in place where that is as safe as the

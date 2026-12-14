@@ -537,6 +537,26 @@ pub(crate) fn copy_line(frames: f64) {
     let [reads_waited, read_wait_us, rewrites, rewrite_us, rewrite_most_us] = crate::list::table_locks_taken();
     let n = |v: u64| v as f64 / frames;
     let mb = |v: u64| v as f64 / 1e6 / frames;
+    let alone = PRELUDES_ALONE.swap(0, Ordering::Relaxed);
+    let [closed, closed_us] = PARKED_CLOSES.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    if closed != 0 {
+        tracing::info!(
+            "perf: parked title lists closed per frame {:.2} taking {:.2} ms of close calls (LARP_PARALLEL_CLOSE={})",
+            n(closed),
+            closed_us as f64 / 1e3 / frames,
+            if parallel_close_on() { "on" } else { "off" },
+        );
+    }
+    let refused = PARKS_REFUSED.swap(0, Ordering::Relaxed);
+    if alone != 0 || refused != 0 {
+        tracing::info!(
+            "perf: maintenance lists of their own per frame {:.2}; title lists closed at once, the open ones at the cap \
+             {:.2} (LARP_PENDING_CLOSES={})",
+            n(alone),
+            n(refused),
+            most_pending_closes(),
+        );
+    }
     let class = |k: CopyClass| (n(c[2 * k as usize]), mb(c[2 * k as usize + 1]));
     let [h, o, t, w] = [CopyClass::Heap, CopyClass::Object, CopyClass::Taken, CopyClass::Pieces].map(class);
     // For A/B runs (info, so release builds say it): what the copy queue
@@ -569,6 +589,12 @@ pub(crate) fn copy_line(frames: f64) {
             n(reads_waited),
             read_wait_us as f64 / 1e3 / frames,
         );
+    }
+    // Where the submission thread's time goes, every frame (not only the
+    // long ones the hitch line names): milliseconds per frame by stage.
+    let prep = crate::submitzones::prep_average(frames);
+    if !prep.is_empty() {
+        tracing::info!("perf: submission prep per frame (ms) {prep}");
     }
     if c.iter().all(|&v| v == 0) && waits == [0, 0] {
         return;
@@ -2642,6 +2668,152 @@ const GPU_TWIN_SYNCED: u8 = 3;
 /// parked by title workers while waiting for a submission to take them.
 const MOST_PENDING_CLOSES: usize = 64;
 static PENDING_CLOSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Since the last perf line: title lists closed at once because
+/// [`most_pending_closes`] were already parked, and maintenance sent in a
+/// list of its own because no title list was left open to take it.
+static PARKS_REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PRELUDES_ALONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many title lists may stay open for maintenance appended after
+/// them: `LARP_PENDING_CLOSES` (8 to 512, read once), else
+/// [`MOST_PENDING_CLOSES`]. A parked list holds its allocator, so more of
+/// them is more allocators in use at once, and fewer prelude lists of
+/// their own (each a gap on the card).
+fn most_pending_closes() -> usize {
+    static MOST: OnceLock<usize> = OnceLock::new();
+    *MOST.get_or_init(|| pending_closes_from(std::env::var("LARP_PENDING_CLOSES").ok().as_deref()))
+}
+
+fn pending_closes_from(v: Option<&str>) -> usize {
+    v.and_then(|v| v.trim().parse::<usize>().ok()).map_or(MOST_PENDING_CLOSES, |n| n.clamp(8, 512))
+}
+
+/// Since the last perf line: parked title lists closed by the submitter,
+/// and the microseconds the submitter spent closing them.
+static PARKED_CLOSES: [std::sync::atomic::AtomicU64; 2] =
+    [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+
+/// The fewest parked closes of one submission split over threads.
+const PARALLEL_CLOSE_LEAST: usize = 8;
+
+/// `LARP_PARALLEL_CLOSE` (off by default, read once): a submission's
+/// parked title lists are closed after its loop, split over up to four
+/// threads, instead of one at a time as the loop reaches them. Each
+/// `Close` is the driver's work on the submitter's critical path.
+fn parallel_close_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| switch_from(std::env::var("LARP_PARALLEL_CLOSE").ok().as_deref()))
+}
+
+fn switch_from(v: Option<&str>) -> bool {
+    v.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+/// Threads for `n` closes: the submitter alone under
+/// [`PARALLEL_CLOSE_LEAST`], else one per half of it, at most four.
+fn close_parts(n: usize) -> usize {
+    if n < PARALLEL_CLOSE_LEAST { 1 } else { (n / (PARALLEL_CLOSE_LEAST / 2)).clamp(2, 4) }
+}
+
+/// A parked title list the loop is done with: closed now, or kept in
+/// `later` for [`close_parked`] when [`parallel_close_on`].
+fn close_when_done<'a>(later: &mut Vec<&'a HostList>, list: &'a HostList) {
+    if parallel_close_on() && list.pending_close() {
+        later.push(list);
+    } else {
+        list.finish_pending_close();
+    }
+}
+
+/// Each of `later` once: the title may send one list twice in a
+/// submission (`execute_late_group`'s `unique`), and a list still parked
+/// is kept again the second time; two threads must not close it at once.
+fn once_each<T>(later: &mut Vec<&T>) {
+    later.sort_unstable_by_key(|list| std::ptr::from_ref::<T>(list) as usize);
+    later.dedup_by(|a, b| std::ptr::eq(*a, *b));
+}
+
+/// Closes the parked lists [`close_when_done`] kept, before the
+/// submission's lists go to the queue.
+fn close_parked(later: &mut Vec<&HostList>) {
+    once_each(later);
+    let parts = close_parts(later.len());
+    if parts == 1 {
+        later.iter().for_each(|list| list.finish_pending_close());
+    } else {
+        /// One thread's share of the closes.
+        struct Share<'a>(&'a [&'a HostList]);
+        // SAFETY: each parked list is in exactly one share and closed by
+        // that thread alone, after the submitter's loop is done with it (as
+        // a worker records a list the submitter later closes). A close
+        // touches the list's own command list (free-threaded when not used
+        // at once), its mutex-guarded marks and leases, and atomics.
+        unsafe impl Send for Share<'_> {}
+        impl Share<'_> {
+            fn close(&self) {
+                self.0.iter().for_each(|list| list.finish_pending_close());
+            }
+        }
+        let chunk = later.len().div_ceil(parts);
+        std::thread::scope(|scope| {
+            let mut chunks = later.chunks(chunk).map(Share);
+            let own = chunks.next();
+            for share in chunks {
+                scope.spawn(move || share.close());
+            }
+            if let Some(share) = own {
+                share.close();
+            }
+        });
+    }
+    later.clear();
+}
+
+#[cfg(test)]
+mod pending_closes_tests {
+    use super::*;
+
+    #[test]
+    fn unset_or_garbage_keeps_the_default() {
+        assert_eq!(pending_closes_from(None), MOST_PENDING_CLOSES);
+        assert_eq!(pending_closes_from(Some("lots")), MOST_PENDING_CLOSES);
+    }
+
+    #[test]
+    fn a_number_is_taken_within_bounds() {
+        assert_eq!(pending_closes_from(Some(" 128 ")), 128);
+        assert_eq!(pending_closes_from(Some("1")), 8);
+        assert_eq!(pending_closes_from(Some("99999")), 512);
+    }
+
+    #[test]
+    fn parallel_close_is_off_unless_asked() {
+        assert!(!switch_from(None));
+        assert!(!switch_from(Some("0")));
+        assert!(switch_from(Some(" On ")));
+        assert!(switch_from(Some("1")));
+    }
+
+    #[test]
+    fn few_closes_stay_on_the_submitter() {
+        assert_eq!(close_parts(0), 1);
+        assert_eq!(close_parts(PARALLEL_CLOSE_LEAST - 1), 1);
+    }
+
+    #[test]
+    fn a_list_the_title_sent_twice_is_closed_once() {
+        let (a, b) = (1u8, 2u8);
+        let mut later = vec![&a, &b, &a, &b, &a];
+        once_each(&mut later);
+        assert_eq!(later.len(), 2);
+    }
+
+    #[test]
+    fn many_closes_split_up_to_four_ways() {
+        assert_eq!(close_parts(PARALLEL_CLOSE_LEAST), 2);
+        assert_eq!(close_parts(64), 4);
+    }
+}
 
 /// Timestamps per list (diagnostics); commands past them are not timed.
 #[cfg(feature = "diagnostics")]
@@ -7855,6 +8027,7 @@ impl Host {
             Self::record_prelude(&title.list, prelude, Some(&title.list7));
             return false;
         }
+        PRELUDES_ALONE.fetch_add(1, Ordering::Relaxed);
         self.open_prelude(queue, prelude).close(number, lists);
         true
     }
@@ -11078,6 +11251,8 @@ impl Host {
         let mut prelude = SUBMIT_PRELUDE.take();
         prelude.clear();
         let mut title_tail: Option<&HostList> = None;
+        // Parked lists the loop is done with, for `close_parked`.
+        let mut closes: Vec<&HostList> = Vec::new();
         let fold_barriers = !own && !dred_on();
         #[cfg(feature = "diagnostics")]
         let fold_barriers =
@@ -11251,7 +11426,7 @@ impl Host {
                 let tail = title_tail.take();
                 let standalone = self.flush_prelude(queue, this_submission, &mut prelude, tail, &mut lists);
                 if let Some(title) = tail {
-                    title.finish_pending_close();
+                    close_when_done(&mut closes, title);
                 }
                 standalone
             } else {
@@ -11277,7 +11452,7 @@ impl Host {
             if send_title_list && can_append_prelude(unique && fold_barriers, write_mark, separate) && list.pending_close() {
                 title_tail = Some(*list);
             } else {
-                list.finish_pending_close();
+                close_when_done(&mut closes, list);
             }
             // A list that ends at a bottom-of-pipe value write a queue may
             // wait for ends a group: the fence is signalled behind it, and
@@ -11294,6 +11469,7 @@ impl Host {
             self.flush_prelude(queue, this_submission, &mut prelude, title_tail, &mut lists);
             title_tail.map(SubmissionTail::Title)
         };
+        close_parked(&mut closes);
         crate::cardzones::layers_before(runs.len(), queue);
         // Copies of the textures the title reads by raw address
         // (`crate::copyback`), behind the lists that wrote them; every
@@ -12200,11 +12376,14 @@ impl HostList {
         let can_park = can_park && crate::capture::folder().is_none() && !crate::passrec::on();
         if can_park
             && PENDING_CLOSES
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < MOST_PENDING_CLOSES).then_some(n + 1))
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < most_pending_closes()).then_some(n + 1))
                 .is_ok()
         {
             self.pending_close.store(true, Ordering::Release);
         } else {
+            if can_park {
+                PARKS_REFUSED.fetch_add(1, Ordering::Relaxed);
+            }
             self.close_native();
         }
     }
@@ -12215,7 +12394,10 @@ impl HostList {
 
     fn finish_pending_close(&self) {
         if self.pending_close() {
+            let started = std::time::Instant::now();
             self.close_native();
+            PARKED_CLOSES[0].fetch_add(1, Ordering::Relaxed);
+            PARKED_CLOSES[1].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
             self.pending_close.store(false, Ordering::Relaxed);
             PENDING_CLOSES.fetch_sub(1, Ordering::Relaxed);
         }
@@ -13136,6 +13318,15 @@ impl HostList {
             return;
         }
         deferred.copies.push(Step::Fill(dst as usize, src as usize, len, from));
+    }
+
+    /// As [`Self::defer_fill`], but done now: for title memory the title
+    /// writes again before the list is submitted (`crate::hairtables`).
+    pub(crate) fn fill_now(&self, dst: *mut u8, src: *const u8, len: usize) {
+        let src = crate::pieces::readable(src as u64, len as u64, crate::pieces::Reader::Fill) as *const u8;
+        // Read as the step at submission reads it.
+        let _read = crate::safecopy::step();
+        copy_mapped(dst, src, len, false);
     }
 
     /// Diagnostics: a bind of `pipeline` names `size` bytes of constants at

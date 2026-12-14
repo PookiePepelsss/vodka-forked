@@ -230,11 +230,34 @@ extern "system" fn create_queue(
     )
 }
 
+fn staging_override() -> Option<u64> {
+    static OVERRIDE: OnceLock<Option<u64>> = OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        std::env::var("LARP_DSTORAGE_STAGING_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|mb| mb.clamp(16, 1024) << 20)
+    })
+}
+
+/// Machine-adaptive staging floor (bytes) so area-load decode bursts are not
+/// throttled to the console's 32 MiB limit on PCs with sufficient RAM.
+fn staging_floor(ram_gib: Option<u64>) -> u64 {
+    match ram_gib {
+        Some(gb) if gb >= 20 => 128 << 20,
+        Some(gb) if gb >= 14 => 64 << 20,
+        Some(_) => STAGING,
+        None => 64 << 20,
+    }
+}
+
 /// The title asks for 32 MiB and stops if this fails.
 extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
-    tracing::debug!(size, "dstorage: staging buffer size");
+    let floor = staging_floor(total_ram_gib());
+    let effective = staging_override().unwrap_or_else(|| u64::from(size).max(floor));
+    tracing::debug!(requested = size, effective, "dstorage: staging buffer size");
     if let Some(scheduler) = scheduler() {
-        scheduler.lock().staging = u64::from(size);
+        scheduler.lock().staging = effective;
     }
     S_OK
 }
@@ -480,24 +503,37 @@ fn total_ram_gib() -> Option<u64> {
     None
 }
 
-/// Physical-RAM worker tiers matching `larp_gpu::pipeline::make::memory_cap`.
+/// Physical-RAM worker tiers for DirectStorage decompression workers.
 ///
-/// RAM shared with pipeline compilation, staging and per-worker decode
-/// buffers limits the default worker pool. Explicit worker overrides
-/// still take precedence. Workers run at normal priority for streaming.
+/// Unset `LARP_DSTORAGE_WORKERS` shares system RAM with concurrent host
+/// D3D12 pipeline compilation and DirectStorage staging. Bounding default
+/// decompression workers to `memory_cap(ram_gib)` (4 at <=16 GiB, 6 at <=24 GiB,
+/// 8 above or if unknown; `GlobalMemoryStatusEx` rounds `ullTotalPhys >> 30`
+/// down, so 16/24/32/64 GiB hosts typically report 15/23/31/63 GiB) and
+/// `cpu_cap` (half of logical threads, capped at 8) keeps decode concurrency
+/// responsive without oversubscribing memory or CPU. Explicit
+/// `LARP_DSTORAGE_WORKERS` / `DARNER_DSTORAGE_WORKERS` stays uncapped by RAM
+/// (`clamp(1, 64)`).
 fn memory_cap(ram_gib: Option<u64>) -> usize {
     match ram_gib {
         Some(gb) if gb <= 16 => 4,
         Some(gb) if gb <= 24 => 6,
-        Some(gb) if gb <= 32 => 12,
-        Some(gb) if gb <= 64 => 16,
-        Some(_) => 24,
+        Some(_) => 8,
         None => 8,
     }
 }
 
 fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
-    parallelism.max(1).min(memory_cap(ram_gib))
+    // Cap default workers at 8 on 12+ logical threads (avoiding 12/16/24-worker
+    // contention during area loads) while scaling down on smaller CPUs/RAM.
+    let cpu_cap = if parallelism >= 12 {
+        8
+    } else if parallelism >= 8 {
+        (parallelism / 2).max(4)
+    } else {
+        parallelism.max(1)
+    };
+    cpu_cap.min(memory_cap(ram_gib))
 }
 
 // On smaller CPUs a burst of ordinary reads can occupy every logical
@@ -528,7 +564,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     next_id: 0,
                     next_seq: 0,
                     staged: 0,
-                    staging: STAGING,
+                    staging: staging_override().unwrap_or_else(|| staging_floor(total_ram_gib())),
                     starved: false,
                     blocked: None,
                     clock: [0; 4],
@@ -575,8 +611,7 @@ impl Scheduler {
     }
 }
 
-/// Keeps BCPack requests' decoded bytes in `dir` (a folder of the cache)
-/// across runs ([`store`]).
+/// Keeps decoded BCPack and optional archive entries in `dir` across runs.
 pub fn use_cache(dir: std::path::PathBuf) {
     store::open(dir);
 }
@@ -1239,7 +1274,27 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         // world's first frame). It is read beside and copied in: our copy
         // faults into the guard like the title's own writes.
         let bytes = if options & MEMORY_SOURCE == 0 {
-            Some(read_file_bytes(request)?)
+            let wanted = store::wanted(request, file_id(request));
+            let stored = wanted.as_ref().and_then(|w| w.get()).filter(|s| s.bytes().len() == size);
+            if let (Some(wanted), Some(stored)) = (&wanted, stored) {
+                if store::check() {
+                    let source = read_file_bytes(request).ok();
+                    wanted.checked(request, stored.bytes(), source.as_deref());
+                }
+                return stats::timed(Phase::Write, || {
+                    into_destination(request, into, size, |out| {
+                        out.copy_from_slice(stored.bytes());
+                        Ok(size)
+                    })
+                })
+                .map(|()| Served::Stored)
+                .map_err(|hr| fail(hr, "copying"));
+            }
+            let bytes = read_file_bytes(request)?;
+            if let Some(wanted) = wanted && let Some(kept) = wanted.keep(&bytes) {
+                wanted.put(kept);
+            }
+            Some(bytes)
         } else {
             None
         };
@@ -1263,8 +1318,8 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         return Ok(Served::Decoded);
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
-    // The store: a BCPack request from a file it holds is written from
-    // there, through the same destination path as a decode.
+    // File-backed BCPack and optional zlib requests outside the RAM cache
+    // use the same destination path as a decode.
     let wanted = store::wanted(request, file_id(request));
     let stored = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.get()));
     if let (Some(wanted), Some(stored)) = (&wanted, stored) {
@@ -1536,7 +1591,13 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         out.copy_from_slice(unsafe { std::slice::from_raw_parts(request.source.cast(), out.len()) });
         return Ok(());
     }
-    // SAFETY: a file object we created; the title keeps it open.
+    read_archive(request, out).map_err(|(done, hr)| fail_with_read(request, hr, "reading the source", Some(done)))
+}
+
+/// A speculative archive read can fail outside the requested range. Let
+/// the caller retry the exact range before reporting a title read failure.
+fn read_archive(request: &Request, out: &mut [u8]) -> Result<(), (usize, HRESULT)> {
+    // SAFETY: callers have checked the file source and the queued read owns a reference.
     let entry = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
     let owned = entry.reader();
     let file = owned.as_ref().unwrap_or(&entry.file);
@@ -1544,7 +1605,7 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     if let Some(reader) = owned {
         entry.readers.lock().unwrap_or_else(|e| e.into_inner()).push(reader);
     }
-    result.map_err(|(done, hr)| fail_with_read(request, hr, "reading the source", Some(done)))
+    result
 }
 
 /// The range has already been checked against the file length. Report the
@@ -1678,17 +1739,19 @@ mod queue_tests {
         assert_eq!(dstorage_workers_for(Some(17), 16), 6);
         assert_eq!(dstorage_workers_for(Some(23), 16), 6);
         assert_eq!(dstorage_workers_for(Some(24), 16), 6);
-        assert_eq!(dstorage_workers_for(Some(25), 16), 12);
-        assert_eq!(dstorage_workers_for(Some(31), 24), 12);
-        assert_eq!(dstorage_workers_for(Some(32), 16), 12);
-        assert_eq!(dstorage_workers_for(Some(33), 32), 16);
-        assert_eq!(dstorage_workers_for(Some(63), 32), 16);
-        assert_eq!(dstorage_workers_for(Some(64), 32), 16);
-        assert_eq!(dstorage_workers_for(Some(65), 32), 24);
-        assert_eq!(dstorage_workers_for(Some(128), 32), 24);
+        assert_eq!(dstorage_workers_for(Some(25), 16), 8);
+        assert_eq!(dstorage_workers_for(Some(31), 24), 8);
+        assert_eq!(dstorage_workers_for(Some(32), 16), 8);
+        assert_eq!(dstorage_workers_for(Some(63), 32), 8);
+        assert_eq!(dstorage_workers_for(Some(128), 32), 8);
         assert_eq!(dstorage_workers_for(None, 12), 8);
+        assert_eq!(dstorage_workers_for(Some(32), 8), 4);
         assert_eq!(dstorage_workers_for(Some(32), 4), 4);
         assert_eq!(dstorage_workers_for(Some(16), 0), 1);
+
+        assert_eq!(staging_floor(Some(8)), 32 << 20);
+        assert_eq!(staging_floor(Some(15)), 64 << 20);
+        assert_eq!(staging_floor(Some(31)), 128 << 20);
     }
 
     fn test_lanes(staging: u64) -> Lanes {

@@ -1,6 +1,9 @@
 //! The decoded-result store: the bytes a BCPack request with a file source
 //! decoded to, kept across runs so that the same request again is a read
 //! of the store and a copy, with no inflate and no BCPack decode.
+//! With LARP_DSTORAGE_ARCHIVES=1 the same store also keeps plain file
+//! reads and successfully decoded zlib blocks. The decoding bits in the
+//! existing key separate these from BCPack and from each other.
 //!
 //! An entry is keyed by what decides its bytes: the file as the title
 //! opened it (its path, size and modification time), the source offset and
@@ -341,6 +344,7 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
     DATA_END.store(data_end, Relaxed);
     tracing::info!(
         dir = %dir.display(),
+        archives = archives(),
         entries = map.len(),
         mb = data_end >> 20,
         cap_gb = store.cap >> 30,
@@ -547,12 +551,91 @@ pub(crate) struct Wanted<'a> {
     file: &'a FileId,
 }
 
-/// The store's interest in a request: a BCPack request (with or without
-/// zlib) from a file the store can tell apart, while the store is open.
-/// zlib alone is not stored: its inflate is a small part of the requests'
-/// time, and a hit would read more bytes than the source it saves.
+/// Opt in when random seeks on the source drive cost more than reading
+/// the (potentially larger) decoded result from a faster cache drive.
+pub(super) fn archives() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_DSTORAGE_ARCHIVES").is_some_and(|v| v == "1"))
+}
+
+/// Optional aligned source windows for nearby zlib requests on a seek-bound
+/// drive. Store them as plain file reads, so no new record format is needed.
+fn window_bytes() -> u64 {
+    static SIZE: OnceLock<u64> = OnceLock::new();
+    *SIZE.get_or_init(|| match std::env::var("LARP_DSTORAGE_READAHEAD_KB").ok().as_deref() {
+        Some("64") => 64 << 10,
+        Some("128") => 128 << 10,
+        Some("256") => 256 << 10,
+        _ => 0,
+    })
+}
+
+static WINDOW_HITS: AtomicU64 = AtomicU64::new(0);
+static WINDOW_READS: AtomicU64 = AtomicU64::new(0);
+
+impl<'a> Wanted<'a> {
+    /// On a decoded miss, assemble just the requested stream from one or
+    /// two windows. A miss when the store is full, an invalid range or a
+    /// failed larger read falls back to the normal exact read and recovery.
+    pub(super) fn read_ahead(&self, request: &Request) -> Option<(Vec<u8>, Vec<(Wanted<'a>, Kept)>)> {
+        let width = window_bytes();
+        let n = u64::from(request.source_size);
+        let end = request.offset.checked_add(n)?;
+        if request.options != ZLIB || n == 0 || n > width || end > self.file.size
+            || request.file_source().is_none() || STATE.load(Acquire) != READY || check()
+        {
+            return None;
+        }
+        let mut bytes = Vec::with_capacity(n as usize);
+        let mut pending = Vec::new();
+        let mut start = request.offset / width * width;
+        while start < end {
+            let len = width.min(self.file.size - start);
+            let window = Request {
+                options: 0,
+                offset: start,
+                source_size: len as u32,
+                destination_size: len as u32,
+                ..*request
+            };
+            let wanted = Wanted { key: Key::of(self.file, &window), file: self.file };
+            let from = request.offset.saturating_sub(start) as usize;
+            let to = len.min(end - start) as usize;
+            if let Some(stored) = wanted.get().filter(|s| s.bytes().len() == len as usize) {
+                bytes.extend_from_slice(&stored.bytes()[from..to]);
+                WINDOW_HITS.fetch_add(1, Relaxed);
+            } else {
+                if FULL.load(Relaxed) || !WRITING.load(Acquire) {
+                    return None;
+                }
+                let mut data = vec![0; len as usize];
+                super::stats::timed(super::Phase::Read, || super::read_archive(&window, &mut data)).ok()?;
+                WINDOW_READS.fetch_add(1, Relaxed);
+                bytes.extend_from_slice(&data[from..to]);
+                if let Some(kept) = wanted.keep(&data) {
+                    pending.push((wanted, kept));
+                }
+            }
+            start += len;
+        }
+        Some((bytes, pending))
+    }
+}
+
+/// The new requests share the existing byte cap, CRC and bounded writer.
+/// Skip large sequential reads and empty requests.
+fn archive_candidate(request: &Request) -> bool {
+    let len = match request.options {
+        0 => request.source_size,
+        ZLIB => request.destination_size,
+        _ => return false,
+    };
+    request.source_size != 0 && (1..=(4 << 20)).contains(&len)
+}
+
+/// A file request the store can tell apart, while the store is open.
 pub(crate) fn wanted<'a>(request: &Request, file: Option<&'a FileId>) -> Option<Wanted<'a>> {
-    if request.options & BCPACK == 0 {
+    if request.options & BCPACK == 0 && !(archives() && archive_candidate(request)) {
         return None;
     }
     match STATE.load(Acquire) {
@@ -663,7 +746,28 @@ impl Wanted<'_> {
             return None;
         }
         let store = STORE.get()?;
-        self.get_from(store)
+        if !archives() || cfg!(feature = "diagnostics") {
+            return self.get_from(store);
+        }
+        static LOOKUPS: AtomicU64 = AtomicU64::new(0);
+        let ticket = LOOKUPS.fetch_add(1, Relaxed) + 1;
+        let stored = self.get_from(store);
+        if ticket.is_multiple_of(4096) {
+            // Other readers can finish while this thread reads the record.
+            // Sample the number of started lookups after the hit count.
+            let hits = HITS.load(Relaxed);
+            let lookups = LOOKUPS.load(Relaxed);
+            tracing::info!(
+                lookups,
+                hits,
+                bad = BAD.load(Relaxed),
+                window_hits = WINDOW_HITS.load(Relaxed),
+                window_reads = WINDOW_READS.load(Relaxed),
+                mb = DATA_END.load(Relaxed) >> 20,
+                "dstorage store: archive cache"
+            );
+        }
+        stored
     }
 
     fn get_from(&self, store: &Store) -> Option<Stored> {
@@ -804,7 +908,7 @@ pub(crate) fn report() {
     };
     let mb = |b: u64| b as f64 / 1e6;
     tracing::debug!(
-        "dstorage store ({state}): BCPack requests served {} ({:.1} MB), not found {}, bad entries {}, \
+        "dstorage store ({state}): requests served {} ({:.1} MB), not found {}, bad entries {}, \
          not looked up: memory source {}, store not read yet {}, file not known {}; stored {} ({:.1} MB), \
          already stored {}, not stored: writer's queue full {}, over the cap {}; in the store {} entries, \
          {:.2} GB; checked {}, different {}",
@@ -896,6 +1000,151 @@ mod tests {
             path: file.path.clone(),
             bytes: Kept(payload),
         }
+    }
+
+    #[test]
+    fn archive_selection_only_accepts_bounded_plain_and_zlib_files() {
+        let request = Request {
+            options: 0,
+            destination: std::ptr::null_mut(),
+            _page_offset: 0,
+            destination_size: 8192,
+            source: std::ptr::null(),
+            offset: 123,
+            source_size: 4096,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        for options in [0, ZLIB] {
+            let file = Request { options, ..request };
+            assert!(archive_candidate(&file));
+            assert!(!archive_candidate(&Request { source_size: 0, ..file }));
+            assert!(!archive_candidate(&Request { options: options | MEMORY_SOURCE, ..file }));
+            assert!(!archive_candidate(&Request { options: options | BCPACK, ..file }));
+            assert!(!archive_candidate(&Request {
+                source_size: (4 << 20) + 1,
+                destination_size: (4 << 20) + 1,
+                ..file
+            }));
+        }
+        let file = fake_file("G:\\archive.rpf");
+        let plain = Key::of(&file, &request);
+        let zlib = Key::of(&file, &Request { options: ZLIB, ..request });
+        let bc = Key::of(&file, &Request { options: BCPACK, ..request });
+        assert!(plain != zlib && zlib != bc && plain != bc);
+        assert!(plain != Key::of(&FileId { time: file.time + 1, ..file }, &request));
+    }
+
+    // Run in a separate process for each pass: the global store has one
+    // writer for its lifetime and the second pass must start with cold RAM.
+    #[test]
+    fn archive_dispatch_survives_restart() {
+        use super::super::{Destination, FILE_VTABLE, File, Instance, Object, execute};
+        use std::time::{Duration, Instant};
+
+        const CHILD: &str = "LARP_TEST_ARCHIVE_PASS";
+        let Some(pass) = std::env::var_os(CHILD) else {
+            let dir = TempDir::new("archive");
+            let mut buf = vec![0; zlib_rs::compress_bound(8192)];
+            let (compressed, code) = zlib_rs::compress_slice(&mut buf, &[0x53; 8192], Default::default());
+            assert_eq!(code, zlib_rs::ReturnCode::Ok);
+            std::fs::write(dir.0.join("source.bin"), &*compressed).unwrap();
+            let mut windows = vec![0; (64 << 10) - 4];
+            windows[16..16 + compressed.len()].copy_from_slice(compressed);
+            windows.extend_from_slice(compressed);
+            std::fs::write(dir.0.join("windows.bin"), windows).unwrap();
+            for pass in ["write", "read", "disabled", "full", "span", "reuse"] {
+                let windows = matches!(pass, "full" | "span" | "reuse");
+                let status = std::process::Command::new(std::env::current_exe().unwrap())
+                    .current_dir(&dir.0)
+                    .arg("archive_dispatch_survives_restart")
+                    .env(CHILD, pass)
+                    .env("LARP_DSTORAGE_ARCHIVES", if pass == "disabled" { "0" } else { "1" })
+                    .env("LARP_DSTORAGE_READAHEAD_KB", if windows { "64" } else { "0" })
+                    .env_remove("LARP_DSTORAGE_CACHE_CHECK")
+                    .env("LARP_DSTORAGE_CACHE_GB", "1")
+                    .env("LARP_INFLATE_CACHE_MB", "64")
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "archive pass {pass}");
+            }
+            return;
+        };
+        let wait = |predicate: fn() -> bool| {
+            let start = Instant::now();
+            while !predicate() {
+                assert!(start.elapsed() < Duration::from_secs(10), "store timed out");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        open(std::env::current_dir().unwrap());
+        wait(|| STATE.load(Acquire) == READY);
+        let windows = pass == "full" || pass == "span" || pass == "reuse";
+        if pass == "full" || pass == "reuse" {
+            // A full store can serve previous windows, but a miss must
+            // fall back to an exact read without speculative I/O.
+            FULL.store(true, Relaxed);
+        }
+        let path = if windows { "windows.bin" } else { "source.bin" };
+        let input = std::fs::read("source.bin").unwrap();
+        let handle = std::fs::File::open(path).unwrap();
+        let id = FileId::of(path, &handle);
+        let file = Instance {
+            base: Object::new("dstorage file", &FILE_VTABLE),
+            refs: std::sync::atomic::AtomicU32::new(1),
+            state: File::new(handle, id),
+        };
+        // The second stream spans two windows and ends exactly at EOF.
+        // The next process can read the unseen first stream without an HDD read.
+        let cases: &[(u64, u64)] = if pass == "full" || pass == "span" {
+            &[(ZLIB, (64 << 10) - 4)]
+        } else if pass == "reuse" {
+            &[(ZLIB, 16), (ZLIB, (64 << 10) - 4), (ZLIB, 16)]
+        } else {
+            &[(0, 0), (ZLIB, 0), (ZLIB, 0)]
+        };
+        for &(options, offset) in cases {
+            let mut out = [0xa5; 8193];
+            let req = Request {
+                options,
+                destination: out.as_mut_ptr().cast(),
+                _page_offset: 0,
+                destination_size: out.len() as u32,
+                source: std::ptr::from_ref(&file).cast(),
+                offset,
+                source_size: input.len() as u32,
+                intermediate_size: 0,
+                tag: 0,
+                name: std::ptr::null(),
+            };
+            execute(&req, Some(&Destination::Title)).unwrap();
+            let expected: &[u8] = if options == 0 { &input } else { &[0x53; 8192] };
+            assert_eq!(&out[..expected.len()], expected);
+            assert!(out[expected.len()..].iter().all(|&v| v == 0xa5));
+        }
+        if pass == "full" {
+            assert_eq!(WINDOW_READS.load(Relaxed), 0);
+            assert_eq!(WINDOW_HITS.load(Relaxed), 0);
+            assert_eq!(ENTRIES.load(Relaxed), 2);
+            return;
+        }
+        if pass == "span" {
+            wait(|| ENTRIES.load(Relaxed) == 4);
+            assert_eq!(WINDOW_READS.load(Relaxed), 2);
+            assert_eq!(WINDOW_HITS.load(Relaxed), 0);
+            return;
+        }
+        if pass == "reuse" {
+            assert_eq!(WINDOW_READS.load(Relaxed), 0);
+            assert_eq!(WINDOW_HITS.load(Relaxed), 3);
+            return;
+        }
+        if pass == "write" {
+            wait(|| ENTRIES.load(Relaxed) == 2);
+        }
+        // One plain hit and one zlib hit. The second inflate is a RAM hit.
+        assert_eq!(HITS.load(Relaxed), if pass == "read" { 2 } else { 0 });
     }
 
     #[test]

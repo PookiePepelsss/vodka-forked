@@ -368,6 +368,13 @@ const BOUNDED_SCALAR_READS: &[u64] = include!("by_hash/bounded_scalar_reads.rs")
 /// console rounds to at an edge (`lower`, `point_rounds`). Each entry's comment says which
 /// samples read at texel edges and what reading the texel before them breaks.
 const ROUNDED_POINT_SAMPLES: &[u64] = include!("by_hash/rounded_point_samples.rs");
+/// `Rule::WaveWide` compute programs whose cross-lane operations inside the byte-offset range
+/// `[from, to)` are wave-local early-outs or wave-uniform scalar spills rather than 64-lane
+/// tile reductions: on a Wave32 host (`exchange.is_some()`), masks, mask-SCC tests, lane
+/// reads/writes, and `v_readfirstlane_b32` inside `[from, to)` run per host wave with no
+/// cross-wave LDS barriers and no outer branch widening, while everything outside `[from, to)`
+/// (e.g. the tile reduction and first-lane atomic epilogue) keeps exact 64-lane `WaveWide`.
+const LOCAL_WAVE_BODY: &[(u64, usize, usize)] = include!("by_hash/local_wave_body.rs");
 
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -392,6 +399,8 @@ pub(super) struct Lowering {
     pub bounded_scalar_reads: bool,
     /// [`ROUNDED_POINT_SAMPLES`].
     pub rounded_points: bool,
+    /// [`LOCAL_WAVE_BODY`]: byte-offset range `[from, to)` kept wave-local on Wave32 hosts.
+    pub local_wave_body: Option<(usize, usize)>,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
     pub uint_buffer: Option<(u8, u32)>,
 }
@@ -413,6 +422,7 @@ fn lowering_of(h: u64) -> Lowering {
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
         bounded_scalar_reads: BOUNDED_SCALAR_READS.contains(&h),
         rounded_points: ROUNDED_POINT_SAMPLES.contains(&h),
+        local_wave_body: LOCAL_WAVE_BODY.iter().find(|e| e.0 == h).map(|e| (e.1, e.2)),
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
         // On for AMD hosts, off for others (LARP_CLASSIFIER_UINT=1 / =0 decides): with it
         // on the tiled shadows broke on the RTX 5060 (the scene lost most of its shadows),
@@ -449,6 +459,7 @@ thread_local! {
             exchanged_adds: false,
             bounded_scalar_reads: false,
             rounded_points: false,
+            local_wave_body: None,
             uint_buffer: None,
         }) };
 }
@@ -583,7 +594,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     if l != Lowering::default() {
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
-            bounded_scalar_reads, rounded_points, uint_buffer,
+            bounded_scalar_reads, rounded_points, local_wave_body, uint_buffer,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -611,6 +622,11 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         // Likewise (tag 10).
         if rounded_points {
             f.u64(10);
+        }
+        if let Some((from, to)) = local_wave_body {
+            f.u64(11);
+            f.usize(from);
+            f.usize(to);
         }
         any = true;
     }
@@ -745,7 +761,7 @@ mod loops_open_tests {
 
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 15] = [
+        let tables: [(&str, Vec<u64>); 16] = [
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
@@ -759,6 +775,7 @@ mod loops_open_tests {
             ("EXCHANGED_ADDS", EXCHANGED_ADDS.to_vec()),
             ("BOUNDED_SCALAR_READS", BOUNDED_SCALAR_READS.to_vec()),
             ("ROUNDED_POINT_SAMPLES", ROUNDED_POINT_SAMPLES.to_vec()),
+            ("LOCAL_WAVE_BODY", LOCAL_WAVE_BODY.iter().map(|e| e.0).collect()),
             ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
             ("LOOPS_OPEN", LOOPS_OPEN.to_vec()),
         ];
@@ -782,6 +799,25 @@ mod loops_open_tests {
         }
         assert!(!lowering_of(0xfd67_a8f1_ed9d_bd53).bounded_scalar_reads);
         assert_eq!(BOUNDED_SCALAR_READS.len(), 2);
+    }
+
+    /// The three `CS_GenerateShadowMasks*` `WaveWide` programs keep their shadow-sampling body
+    /// wave-local on Wave32 while preserving full 64-lane `WaveWide` epilogues.
+    #[test]
+    fn local_wave_body_names_the_three_shadow_mask_programs_only() {
+        let expected = [
+            (0x0a5ecfee6b79e13b, 0x10b0, 0x7048),
+            (0xbc76_c37f_9fa3_672b, 0x1080, 0x7018),
+            (0x12b0_005a_30bc_18a9, 0x1250, 0x6fb8),
+        ];
+        assert_eq!(LOCAL_WAVE_BODY.len(), expected.len());
+        for (h, from, to) in expected {
+            assert!(from < to && from % 4 == 0 && to % 4 == 0, "{h:016x}");
+            assert_eq!(rule_of(h), Some(Rule::WaveWide), "{h:016x}");
+            let on = Lowering { local_wave_body: Some((from, to)), ..Lowering::default() };
+            assert_eq!(lowering_of(h), on, "{h:016x}");
+        }
+        assert_eq!(lowering_of(0x0a5ecfee6b79e13c).local_wave_body, None);
     }
 }
 

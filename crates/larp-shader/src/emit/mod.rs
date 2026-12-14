@@ -229,6 +229,29 @@ pub(crate) const FAST_FP: u32 = 512;
 /// On an AMD host with `LARP_SHADER_OPT` unset, fast float math (`FAST_FP` and
 /// `FAST_MUL_LEGACY`) is left out ([`amd_strict_fp`]): it is read at each call,
 /// after the host device says its vendor, so the cache key and translation agree.
+/// `LARP_KEEP_SKIPS` (off by default, read once; one of [`crate::SWITCHES`]): the forms
+/// of a wave64 program without its skips keep those around lane-local work
+/// ([`ir::with_plain_skips_kept`]), tried before the forms that leave every skip out.
+pub fn keep_skips() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_KEEP_SKIPS")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    })
+}
+
+/// `LARP_LEGACY_MUL_RELAX` (off by default, read once; one of [`crate::SWITCHES`]): in a
+/// program that tests a float's class, the legacy products whose operands are finite and
+/// that no class test reads take the fast path anyway (`bitcode::Module::relax_legacy_products`),
+/// as they do in a program with no class test.
+pub fn legacy_mul_relax() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_LEGACY_MUL_RELAX")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    })
+}
+
 pub fn shader_opt() -> u32 {
     static PASSES: std::sync::OnceLock<(u32, bool)> = std::sync::OnceLock::new();
     let (passes, asked) = *PASSES.get_or_init(|| {
@@ -942,7 +965,21 @@ fn emit_forms(
             }
         }
         let forms = [form(ir::without_early_outs(p)), form(ir::without_skips(p, false))];
-        for f in &forms {
+        // With `LARP_KEEP_SKIPS`, each form without skips is tried first with its plain skips
+        // kept ([`ir::with_plain_skips_kept`]): exact, and a host wave with no lane left
+        // skips those regions instead of walking them.
+        let kept = |deep: bool| {
+            keep_skips().then(|| form(ir::with_plain_skips_kept(|| ir::without_skips(p, deep)))).flatten()
+        };
+        for (i, f) in forms.iter().enumerate() {
+            if i == 1
+                && let Some((p, st, io, res)) = &kept(false)
+            {
+                let again = emit_program(c, native, p, st, io, res);
+                if done(&again) {
+                    return again.map(|(shader, _)| shader);
+                }
+            }
             if let Some((p, st, io, res)) = f {
                 let again = emit_program(c, native, p, st, io, res);
                 if done(&again) {
@@ -958,6 +995,12 @@ fn emit_forms(
                 // Every skip left out that the code after it cannot see
                 // ([`ir::without_skips`], `deep`): most of the body is then code every
                 // lane runs, where the two host waves can exchange.
+                if let Some((p, st, io, res)) = &kept(true) {
+                    let again = emit_program(c, native, p, st, io, res);
+                    if done(&again) {
+                        return again.map(|(shader, _)| shader);
+                    }
+                }
                 let deep = form(ir::without_skips(p, true));
                 if let Some((p, st, io, res)) = &deep {
                     let again = emit_program(c, native, p, st, io, res);

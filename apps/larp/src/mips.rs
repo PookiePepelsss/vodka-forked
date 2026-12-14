@@ -1923,6 +1923,22 @@ const _: () = assert!(std::mem::offset_of!(PlainLayout, slice_size) == 64);
 const _: () = assert!(std::mem::offset_of!(PlainLayout, element) == 72);
 
 impl PlainLayout {
+    /// Every field the title or the layer reads (the vtable is always the
+    /// layer's one table): equal keys are the same layout.
+    fn key(&self) -> [u64; 9] {
+        [
+            self.computer,
+            u64::from(self.tiled_row) << 32 | u64::from(self.level),
+            u64::from(self.subresource) << 32 | u64::from(self.slice_index),
+            u64::from(self.row) << 32 | u64::from(self.slice),
+            u64::from(self.rows) << 32 | u64::from(self.depth),
+            u64::from(self.bytes_per_element) << 32 | u64::from(self.pad),
+            self.size,
+            self.slice_size,
+            u64::from(self.element),
+        ]
+    }
+
     fn measures(&self) -> Measures {
         Measures { row: self.row, slice: self.slice, rows: self.rows, depth: self.depth }
     }
@@ -2060,7 +2076,22 @@ pub unsafe fn plain_layout(block: usize) -> usize {
             element: if shift != 0 { (2 * bits) & 0x1FFF_FFFE } else { bits >> 3 },
         }
     };
-    Box::leak(Box::new(layout)) as *mut PlainLayout as usize
+    kept_layout(layout)
+}
+
+/// The kept object for `layout`: one per distinct layout, made the first
+/// time and kept for the process (the title keeps the address it was given).
+/// A view filled every frame asked for a new object each time, which grew
+/// for the whole run.
+fn kept_layout(layout: PlainLayout) -> usize {
+    static KEPT: std::sync::LazyLock<std::sync::RwLock<std::collections::HashMap<[u64; 9], usize>>> =
+        std::sync::LazyLock::new(Default::default);
+    let key = layout.key();
+    if let Some(&kept) = KEPT.read().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return kept;
+    }
+    let mut kept = KEPT.write().unwrap_or_else(|e| e.into_inner());
+    *kept.entry(key).or_insert_with(|| Box::leak(Box::new(layout)) as *mut PlainLayout as usize)
 }
 
 /// The plain images given to the views, kept for the process's life (as
@@ -2755,5 +2786,44 @@ mod row_tests {
         assert_eq!(&*rows_memory(handle, 32).unwrap(), &[1; 32]);
         assert!(ROWS_MISSING.lock().unwrap().remove(&handle));
         layer::field_names(handle, false);
+    }
+}
+
+#[cfg(test)]
+mod kept_layout_tests {
+    use super::{LAYOUT_VTABLE, PlainLayout, kept_layout};
+
+    fn layout(level: u32, row: u32) -> PlainLayout {
+        PlainLayout {
+            vtable: &LAYOUT_VTABLE,
+            computer: 0,
+            tiled_row: row,
+            level,
+            subresource: level,
+            slice_index: 0,
+            row,
+            slice: row * 4,
+            rows: 4,
+            depth: 1,
+            bytes_per_element: 4,
+            pad: 0,
+            size: u64::from(row * 4),
+            slice_size: u64::from(row * 4),
+            element: 4,
+        }
+    }
+
+    #[test]
+    fn the_same_layout_asked_twice_is_one_kept_object() {
+        assert_eq!(kept_layout(layout(3, 256)), kept_layout(layout(3, 256)));
+    }
+
+    #[test]
+    fn different_layouts_keep_their_own_objects() {
+        let a = kept_layout(layout(4, 512));
+        let b = kept_layout(layout(5, 512));
+        assert_ne!(a, b);
+        // SAFETY: kept for the process by `kept_layout`.
+        assert_eq!(unsafe { (*(b as *const PlainLayout)).level }, 5);
     }
 }

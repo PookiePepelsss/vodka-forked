@@ -25,7 +25,9 @@ param(
     [string]$CacheDir = '',
     # Run the vodka.exe in this folder (with its own runtimes and shader-replace)
     # instead of this checkout's target\release.
-    [string]$InstallDir = ''
+    [string]$InstallDir = '',
+    # Leave out the tuned defaults below (the layer's own defaults only).
+    [switch]$Stock
 )
 
 $ErrorActionPreference = 'Stop'
@@ -65,6 +67,22 @@ if ($CacheDir) { $envs['LARP_CACHE_DIR'] = $CacheDir }
 foreach ($pair in @(@('LARP_DLSS_PATH', 'dlss'), @('LARP_STREAMLINE_DIR', 'streamline'), @('LARP_FSR_PATH', 'fsr'))) {
     $dir = Join-Path $bin $pair[1]
     if (Test-Path -LiteralPath $dir) { $envs[$pair[0]] = $dir }
+}
+# Tuned defaults, from the A/B runs of 2026-12-14 (pack beat baseline: copy
+# queue waits 8.6 -> 0 per frame, prep -0.6 ms, fps +1%, 1% low +2%).
+# -Set overrides any of them; -Stock leaves them all out.
+# A value already set in this shell is left as it is.
+if (-not $Stock) {
+    $tuned = [ordered]@{
+        LARP_SMALL_ON_GRAPHICS   = '16384'
+        LARP_HEAP_SCATTER        = '1'
+        LARP_HEAP_SCATTER_MIN    = '1'
+        LARP_DEFER_TABLE_MIRRORS = '1'
+        LARP_RT_FAST_TRACE       = 'safe'
+    }
+    foreach ($k in $tuned.Keys) {
+        if ($null -eq [Environment]::GetEnvironmentVariable($k, 'Process')) { $envs[$k] = $tuned[$k] }
+    }
 }
 foreach ($item in $Set) {
     $name, $value = $item -split '=', 2

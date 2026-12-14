@@ -197,16 +197,45 @@ fn serve_with_limit(request: &Request, limit: usize) -> Option<Result<Entry, HRE
     // No lock held during I/O, decoding or copying to the title. Cache only
     // successful results, and never remember uninitialised destination tails.
     Some((|| {
-        let compressed = super::unpacked_source(request, 0)?;
-        let mut data = vec![0; size as usize];
-        // #820/#827: a decoder may have written part of a block when it
-        // fails, with no reliable byte count. Replay the *same* source in
-        // into_destination so the title sees those writes and the GPU is
-        // notified. Only that path retries the archive and reports failures.
-        let Ok(n) = super::inflate(&compressed, &mut data) else {
-            return Ok(Entry::Replay(compressed));
+        // A RAM hit above never does disk I/O. Promote a persistent hit to
+        // the same working set as a fresh decode.
+        let wanted = super::store::wanted(request, super::file_id(request));
+        let stored = wanted.as_ref().and_then(|w| w.get()).filter(|s| s.bytes().len() <= size as usize);
+        let data = if let (Some(wanted), Some(stored)) = (&wanted, stored) {
+            if super::store::check() {
+                let mut decoded = vec![0; size as usize];
+                let n = super::unpacked_source(request, 0)
+                    .and_then(|source| super::inflate(&source, &mut decoded))
+                    .ok();
+                wanted.checked(request, stored.bytes(), n.map(|n| &decoded[..n]));
+            }
+            stored.bytes().to_vec()
+        } else {
+            let ahead = wanted.as_ref().and_then(|w| w.read_ahead(request));
+            let (compressed, pending) = match ahead {
+                Some((bytes, pending)) => (Cow::Owned(bytes), Some(pending)),
+                None => (super::unpacked_source(request, 0)?, None),
+            };
+            let mut data = vec![0; size as usize];
+            // #820/#827: a decoder may have written part of a block when it
+            // fails, with no reliable byte count. Replay the *same* source in
+            // into_destination so the title sees those writes and the GPU is
+            // notified. Only that path retries the archive and reports failures.
+            let Ok(n) = super::inflate(&compressed, &mut data) else {
+                return Ok(Entry::Replay(compressed));
+            };
+            data.truncate(n);
+            if let Some(pending) = pending {
+                // Only publish a speculative read after the requested stream
+                // inflated successfully. Keep one representation on disk.
+                for (window, kept) in pending {
+                    window.put(kept);
+                }
+            } else if let Some(wanted) = wanted && let Some(kept) = wanted.keep(&data) {
+                wanted.put(kept);
+            }
+            data
         };
-        data.truncate(n);
 
         let decoded = Arc::new(data);
         bucket

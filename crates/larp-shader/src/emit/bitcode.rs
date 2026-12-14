@@ -322,6 +322,13 @@ pub(crate) struct Module {
     allow_fmad_contract: bool,
     /// Pixel blocks where the lowerer proved the quad executes together.
     whole_quad: HashSet<usize>,
+    /// Legacy products (`0 * anything = 0`) kept in their slow form only because the
+    /// program tests a float's class somewhere, as `(result, plain product)`
+    /// ([`Self::relax_legacy_products`]).
+    legacy_relaxable: Vec<(V, V)>,
+    /// Values whose float class the lowering tests, by whatever code
+    /// ([`Self::class_tested`]).
+    class_inputs: Vec<V>,
 }
 
 impl Module {
@@ -648,6 +655,101 @@ impl Module {
             });
         }
         strict
+    }
+
+    /// Legacy product `result` (of the plain `product`) may become the plain one where no
+    /// float class test reads it ([`Self::relax_legacy_products`]).
+    pub fn legacy_relaxable(&mut self, result: V, product: V) {
+        self.legacy_relaxable.push((result, product));
+    }
+
+    /// The lowering tests the float class of `v` (`v_cmp_class`), by `isSpecialFloat`,
+    /// compares or bit tests.
+    pub fn class_tested(&mut self, v: V) {
+        self.class_inputs.push(v);
+    }
+
+    /// The legacy products of [`Self::legacy_relaxable`] that nothing feeding a float class
+    /// test reads become their plain product: the host's float multiply, as the fast legacy
+    /// path gives a program with no class test at all (`emit::FAST_MUL_LEGACY`; its operands
+    /// were found finite). What a class test reads, through LDS too, keeps the zero rule, and
+    /// so does what [`Self::strict_fp_insts`] keeps exact. Runs before any other pass, while
+    /// the kept values still name the instructions they were. Whether any changed.
+    pub(super) fn relax_legacy_products(&mut self) -> bool {
+        let relaxable = std::mem::take(&mut self.legacy_relaxable);
+        if relaxable.is_empty() {
+            return false;
+        }
+        let mut kept = self.strict_fp_insts();
+        let mut work: Vec<u32> = Vec::new();
+        let mark = |v: V, kept: &mut [bool], work: &mut Vec<u32>| {
+            if let V::Inst(i) = v
+                && !kept[i as usize]
+            {
+                kept[i as usize] = true;
+                work.push(i);
+            }
+        };
+        for &v in &self.class_inputs {
+            mark(v, &mut kept, &mut work);
+        }
+        // A class test that reads group memory may read what any thread wrote there; one that
+        // reads a view may read what this program stored in an earlier run (an iterative
+        // simulation's state). Then every such write keeps the zero rule too.
+        let name = |f: u32| self.funcs[f as usize].name.as_str();
+        let reads_view = |n: &str| {
+            n.starts_with("dx.op.")
+                && !n.starts_with("dx.op.loadInput")
+                && (n.contains("Load") || n.contains("sample") || n.contains("Gather") || n.contains("atomic"))
+        };
+        let writes_view = |n: &str| {
+            n.starts_with("dx.op.")
+                && !n.contains("Output")
+                && (n.contains("Store") || n.contains("atomic") || n.contains("Write"))
+        };
+        let (mut seeded_lds, mut seeded_views) = (false, false);
+        while let Some(i) = work.pop() {
+            let op = &self.insts[i as usize].op;
+            let lds = matches!(op, Op::Load(..)) && !seeded_lds;
+            let views = matches!(op, Op::Call(f, _) if reads_view(name(*f))) && !seeded_views;
+            seeded_lds |= lds;
+            seeded_views |= views;
+            if lds || views {
+                for blk in &self.blocks {
+                    for &s in &blk.body {
+                        match &self.insts[s as usize].op {
+                            Op::Store(_, val) | Op::AtomicRmw(_, _, val) if lds => mark(*val, &mut kept, &mut work),
+                            Op::CmpXchg(_, expected, new) if lds => {
+                                mark(*expected, &mut kept, &mut work);
+                                mark(*new, &mut kept, &mut work);
+                            }
+                            Op::Call(f, args) if views && writes_view(name(*f)) => {
+                                for &a in args {
+                                    mark(a, &mut kept, &mut work);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            for_each_operand(&self.insts[i as usize].op, |v| mark(v, &mut kept, &mut work));
+        }
+        let plain: FxHashMap<V, V> = relaxable
+            .into_iter()
+            .filter(|&(result, _)| matches!(result, V::Inst(i) if !kept[i as usize]))
+            .collect();
+        if plain.is_empty() {
+            return false;
+        }
+        for inst in &mut self.insts {
+            map_operands(&mut inst.op, |v| {
+                if let Some(&p) = plain.get(v) {
+                    *v = p;
+                }
+            });
+        }
+        true
     }
 
     pub fn mark_whole_quad(&mut self, block: usize) {
@@ -1696,6 +1798,69 @@ impl Writer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two dynamic floats `x` and `y`, the legacy product's parts `(result, product)` as the
+    /// slow form makes them (kept as relaxable), and an add that uses the result.
+    fn relaxable_product() -> (Module, V, V, V) {
+        let mut m = Module::default();
+        let b = m.new_block();
+        let f32t = m.float();
+        let ptr = m.global("x", f32t, 3);
+        let x = m.load(b, ptr);
+        let y = m.load(b, ptr);
+        let product = m.bin(b, Bin::Mul, x, y);
+        let zero = m.f32(0);
+        let xz = m.cmp(b, pred::OEQ, x, zero);
+        let yz = m.cmp(b, pred::OEQ, y, zero);
+        let either = m.bin(b, Bin::Or, xz, yz);
+        let result = m.select(b, either, zero, product);
+        m.legacy_relaxable(result, product);
+        let user = m.bin(b, Bin::Add, result, result);
+        (m, product, result, user)
+    }
+
+    fn operands(m: &Module, v: V) -> Vec<V> {
+        let V::Inst(i) = v else { panic!("not an instruction") };
+        let mut out = Vec::new();
+        for_each_operand(&m.insts[i as usize].op, |o| out.push(o));
+        out
+    }
+
+    #[test]
+    fn a_legacy_product_no_class_test_reads_becomes_the_plain_one() {
+        let (mut m, product, _, user) = relaxable_product();
+        assert!(m.relax_legacy_products());
+        assert_eq!(operands(&m, user), vec![product, product]);
+    }
+
+    #[test]
+    fn a_legacy_product_stored_where_a_class_test_reads_memory_keeps_its_zero_rule() {
+        // An iterative program: it stores its state and class-tests what it loads, which
+        // may be what an earlier run stored.
+        let (mut m, _, result, user) = relaxable_product();
+        let b = 0;
+        let f32t = m.float();
+        let void = m.void();
+        let i32t = m.int(32);
+        let load_ty = m.func_ty(f32t, vec![i32t]);
+        let load = m.function("dx.op.rawBufferLoad.f32", load_ty, None, false);
+        let store_ty = m.func_ty(void, vec![i32t, f32t]);
+        let store = m.function("dx.op.rawBufferStore.f32", store_ty, None, false);
+        let zero = m.i32(0);
+        let state = m.call(b, load, vec![zero]);
+        m.class_tested(state);
+        m.call(b, store, vec![zero, user]);
+        assert!(!m.relax_legacy_products());
+        assert_eq!(operands(&m, user), vec![result, result]);
+    }
+
+    #[test]
+    fn a_legacy_product_a_class_test_reads_keeps_its_zero_rule() {
+        let (mut m, _, result, user) = relaxable_product();
+        m.class_tested(user);
+        assert!(!m.relax_legacy_products());
+        assert_eq!(operands(&m, user), vec![result, result]);
+    }
 
     #[test]
     fn writer_record_bytes_and_finish_match_reference() {

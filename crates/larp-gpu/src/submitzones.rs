@@ -270,7 +270,38 @@ fn end_stage() {
 /// The submission stages' microseconds since the last call, taken (every
 /// frame; [`prep_top`] names the longest when the frame was long).
 pub(crate) fn prep_taken() -> [u64; CARD_SLOT + 1] {
-    std::array::from_fn(|i| PREP_US[i].swap(0, std::sync::atomic::Ordering::Relaxed))
+    let us: [u64; CARD_SLOT + 1] = std::array::from_fn(|i| PREP_US[i].swap(0, std::sync::atomic::Ordering::Relaxed));
+    for (total, v) in PREP_TOTAL_US.iter().zip(us) {
+        total.fetch_add(v, std::sync::atomic::Ordering::Relaxed);
+    }
+    us
+}
+
+/// Every frame's [`prep_taken`], summed until [`prep_average`] takes them.
+static PREP_TOTAL_US: [std::sync::atomic::AtomicU64; CARD_SLOT + 1] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; CARD_SLOT + 1];
+
+/// The submission stages' milliseconds per frame over `frames`, longest
+/// first, as `name:ms` with the sum first (`total:ms`); the stages under
+/// 0.05 ms left out. Empty when nothing was timed (`LARP_HITCH_MS` unset).
+pub(crate) fn prep_average(frames: f64) -> String {
+    let us: [u64; CARD_SLOT + 1] = std::array::from_fn(|i| PREP_TOTAL_US[i].swap(0, std::sync::atomic::Ordering::Relaxed));
+    prep_average_of(&us, frames)
+}
+
+fn prep_average_of(us: &[u64; CARD_SLOT + 1], frames: f64) -> String {
+    if frames <= 0.0 || us.iter().all(|&v| v == 0) {
+        return String::new();
+    }
+    let ms = |v: u64| v as f64 / 1e3 / frames;
+    let mut named: Vec<(&str, u64)> =
+        TIMED.iter().map(|&(p, name)| (name, us[p as usize])).chain([("card_before", us[CARD_SLOT])]).collect();
+    named.sort_by_key(|&(_, v)| std::cmp::Reverse(v));
+    let total: u64 = us.iter().sum();
+    std::iter::once(format!("total:{:.2}", ms(total)))
+        .chain(named.iter().filter(|&&(_, v)| ms(v) >= 0.05).map(|&(name, v)| format!("{name}:{:.2}", ms(v))))
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// The three longest stages of `us` as `name:ms`; empty when none took 1 ms.
@@ -320,6 +351,16 @@ pub(crate) fn host<R>(f: impl FnOnce() -> R) -> R {
 #[cfg(test)]
 mod timed_tests {
     use super::{CARD_SLOT, Place, TIMED, prep_top, timed_slot};
+
+    #[test]
+    fn the_average_is_per_frame_longest_first_with_the_total() {
+        let mut us = [0u64; CARD_SLOT + 1];
+        us[Place::Preludes as usize] = 6000;
+        us[Place::Steps as usize] = 2000;
+        us[Place::Lock as usize] = 10;
+        assert_eq!(super::prep_average_of(&us, 2.0), "total:4.00,preludes:3.00,steps:1.00");
+        assert_eq!(super::prep_average_of(&[0; CARD_SLOT + 1], 2.0), "");
+    }
 
     #[test]
     fn every_timed_stage_has_its_own_slot_in_place_order() {

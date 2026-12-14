@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.7.3 - VODKA Forked: shader translation, submission work, nine upstream ports
+
+### Performance (on by default)
+- Upstream PR #1738: a fault-ring division moved off every global memory access, more fused multiply-adds, raw UAV loads and stores combined.
+- Upstream PR #1850: the tiled shadow-mask compute shaders stay wave-local on 32-lane hosts (much cheaper in hair close-ups).
+- Upstream PR #1828: ordinary draws skip the rectangle lookup. PR #1920 (part): quad-key lookups without temporary strings.
+- Upstream PR #1647: DirectStorage worker cap and adaptive staging, sharded texture-event workers, spare upload arenas kept 60 s.
+- Upstream PR #1645 (part): task-graph join wake-up (`LARP_JOIN_WAKE`, opt-in) and adaptive wait polling. Direct fed heaps were already on.
+
+### Fixes
+- Upstream PR #1881: hair no longer flashes grey at 30 fps (the hair colour tables are read when the copy is recorded).
+- Upstream PR #1634: `LARP_COPY_SLAB` gate for the copy slab (default on).
+- A view made from a CPU table no longer allocates a new layout object on every fill (bounded growth fixed).
+
+### To try (opt-in, untested in game; the first launch with any of them re-translates every shader)
+- `LARP_LEGACY_MUL_RELAX=1`: legacy multiplies that no float-class test reads take the fast path (about 20 % fewer instructions in the heaviest pixel shaders). Programs that store state and class-test what they load keep the exact rule.
+- `LARP_KEEP_SKIPS=1`: tiled shadow compute shaders keep their skip branches around lane-local work.
+- `LARP_PARALLEL_CLOSE=1`: a submission's parked command lists are closed on up to four threads.
+- Measured on an RTX 5060 Ti at 1440p (+1 % fps, +2 % 1 % lows, copy-queue waits 8.6 to 0 a frame): `LARP_SMALL_ON_GRAPHICS=16384 LARP_HEAP_SCATTER=1 LARP_HEAP_SCATTER_MIN=1 LARP_DEFER_TABLE_MIRRORS=1 LARP_RT_FAST_TRACE=safe`.
+
+### Diagnostics
+- New perf lines: submission preparation per frame, maintenance lists of their own, parked list close time. `LARP_SHADER_SAVE_ONLY=<hash>,...` saves only those programs' translations (never the title's own shader).
+
+Each upstream pull request is its author's work. The first launch of this build translates every shader again (it can take a long time) and replays its pipelines.
+
 ## 0.7.2 - VODKA Forked: fixes, nine upstream ports, launcher Play fix
 
 ### Fixes

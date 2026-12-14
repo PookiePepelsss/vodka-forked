@@ -319,13 +319,21 @@ impl Shader {
                 }
                 // `LARP_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
+                // `LARP_SHADER_SAVE_ONLY=<hash>,...` keeps it to those programs, and to
+                // the translation alone (no copy of the title's own shader).
                 if let Some(dir) = std::env::var_os("LARP_SHADER_SAVE") {
-                    let dir = std::path::PathBuf::from(dir);
-                    let _ = std::fs::create_dir_all(&dir);
-                    let stem = format!("{}.{}", self.hash, self.stage);
-                    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
-                    if let Ok(t) = &done {
-                        let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
+                    let only = std::env::var("LARP_SHADER_SAVE_ONLY").ok();
+                    let (save, original) = save_choice(only.as_deref(), &self.hash);
+                    if save {
+                        let dir = std::path::PathBuf::from(dir);
+                        let _ = std::fs::create_dir_all(&dir);
+                        let stem = format!("{}.{}", self.hash, self.stage);
+                        if original {
+                            let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
+                        }
+                        if let Ok(t) = &done {
+                            let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
+                        }
                     }
                 }
                 // A program translated with screen effects left out (`shader_cache::postfx_strips`,
@@ -1391,6 +1399,37 @@ pub(crate) fn live_quads_report() {
         LIVE_QUADS[1].load(Relaxed)
     );
 }
+/// For `LARP_SHADER_SAVE`: whether the program of `hash` is saved, and
+/// whether with the title's own shader. `only` is `LARP_SHADER_SAVE_ONLY`:
+/// hashes split by commas, then the translation alone.
+fn save_choice(only: Option<&str>, hash: &str) -> (bool, bool) {
+    match only.map(str::trim).filter(|o| !o.is_empty()) {
+        None => (true, true),
+        Some(list) => (list.split(',').any(|h| h.trim().eq_ignore_ascii_case(hash)), false),
+    }
+}
+
+#[cfg(test)]
+mod save_choice_tests {
+    use super::save_choice;
+
+    #[test]
+    fn without_a_list_every_program_is_saved_whole() {
+        assert_eq!(save_choice(None, "ab12"), (true, true));
+        assert_eq!(save_choice(Some(" "), "ab12"), (true, true));
+    }
+
+    #[test]
+    fn a_listed_program_is_saved_as_translated_only() {
+        assert_eq!(save_choice(Some("ff00, AB12"), "ab12"), (true, false));
+    }
+
+    #[test]
+    fn an_unlisted_program_is_not_saved() {
+        assert_eq!(save_choice(Some("ff00"), "ab12"), (false, false));
+    }
+}
+
 #[cfg(test)]
 mod shed_tests {
     use super::*;

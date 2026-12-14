@@ -38,7 +38,18 @@ $logDir = Join-Path $PSScriptRoot '..\ab-logs'
 # Each config is the environment on top of the defaults. Order = suggested test order.
 $configs = [ordered]@{
     # The new defaults (submit-ahead, heap/object direct, merged syncs on).
+    # play.ps1's tuned defaults (the former 'pack' without closes128).
     'baseline'      = @{}
+    # The layer's own defaults, without play.ps1's tuned ones.
+    'stock'         = @{}
+    # Parked title lists closed after the loop on up to four threads.
+    'parallel-close' = @{ LARP_PARALLEL_CLOSE = '1' }
+    # Translator: skips around lane-local work kept (re-translates every shader once).
+    'keep-skips'    = @{ LARP_KEEP_SKIPS = '1' }
+    # Translator: legacy multiplies no float class test reads take the fast path.
+    'legacy-relax'  = @{ LARP_LEGACY_MUL_RELAX = '1' }
+    # Both translator changes plus parallel close.
+    'shader-pack'   = @{ LARP_KEEP_SKIPS = '1'; LARP_LEGACY_MUL_RELAX = '1'; LARP_PARALLEL_CLOSE = '1' }
     # The old behaviour of the switches this round turned on by default.
     'old-defaults'  = @{ LARP_SUBMIT_AHEAD = '0'; LARP_HEAP_DIRECT = '0'; LARP_OBJECT_DIRECT = '0'; LARP_MERGE_SYNCS = '0' }
     # One opt-in each, on top of the new defaults.
@@ -54,7 +65,15 @@ $configs = [ordered]@{
     'defer-mirrors' = @{ LARP_DEFER_TABLE_MIRRORS = '1' }
     # The remaining heap copies through the graphics-queue scatter.
     'scatter'       = @{ LARP_HEAP_SCATTER = '1'; LARP_HEAP_SCATTER_MIN = '16' }
+    # All buffer uploads and heap copies on the graphics queue: it never waits on the copy queue.
+    'no-copy-queue' = @{ LARP_SMALL_ON_GRAPHICS = '16384'; LARP_HEAP_SCATTER = '1'; LARP_HEAP_SCATTER_MIN = '1' }
     # Risky (aliasing hazard): watch for corruption.
+    # Up to 128 title lists kept open so the barriers and upkeep after them join them instead of a list of their own (default 64).
+    'closes128'     = @{ LARP_PENDING_CLOSES = '128' }
+    # The safe ones together: no-copy-queue + closes128 + defer-mirrors + rt-safe.
+    'pack'          = @{ LARP_SMALL_ON_GRAPHICS = '16384'; LARP_HEAP_SCATTER = '1'; LARP_HEAP_SCATTER_MIN = '1'; LARP_PENDING_CLOSES = '128'; LARP_DEFER_TABLE_MIRRORS = '1'; LARP_RT_FAST_TRACE = 'safe' }
+    # The pack plus async5 (5 recording threads, the title's async compute left on).
+    'pack-async5'   = @{ LARP_SMALL_ON_GRAPHICS = '16384'; LARP_HEAP_SCATTER = '1'; LARP_HEAP_SCATTER_MIN = '1'; LARP_PENDING_CLOSES = '128'; LARP_DEFER_TABLE_MIRRORS = '1'; LARP_RT_FAST_TRACE = 'safe'; LARP_SUBRENDER_WORKERS = '5' }
     'no-setup-xq'   = @{ LARP_SETUP_CROSS_QUEUE = '0' }
     # Everything that looked good together (edit after the single runs).
     'combined'      = @{ LARP_SMALL_ON_GRAPHICS = '1'; LARP_FENCE_WAIT_EARLY = '1'; LARP_SWAP_BUFFERS = '3' }
@@ -118,6 +137,7 @@ Write-Host "Play the route, then quit from the game's menu. Log: $out"
 # Through play.ps1: it points the game at the launcher's saves and shader
 # cache (a run without them starts from an empty save folder).
 $play = @{ Game = $Game; Console = $Console; Set = $pairs }
+if ($Config -eq 'stock') { $play.Stock = $true }
 if ($InstallDir) { $play.InstallDir = $InstallDir }
 $before = Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot '..\logs') -Filter 'play-*.log' -ErrorAction SilentlyContinue |
     Sort-Object LastWriteTime | Select-Object -Last 1

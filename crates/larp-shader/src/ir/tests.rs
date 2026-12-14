@@ -433,3 +433,35 @@ fn webs_that_do_not_all_get_a_pair_keep_none() {
     // (53 even codes named, and each web's six sites alone)
     assert_eq!(instructions(&short, "s_mov_b32").len(), 53 + 2 * 6);
 }
+
+/// `if (t < s0) { body }` closed by a pure `s_cbranch_execz` skip.
+fn a_skip_around(body: &[u32]) -> Program {
+    let mut words = vec![
+        0x7D88_0000,                     // v_cmp_gt_u32 vcc, s0, v0
+        0xBE8C_246A,                     // s_and_saveexec_b64 s[12:13], vcc
+        0xBF88_0000 | body.len() as u32, // s_cbranch_execz past the body
+    ];
+    words.extend_from_slice(body);
+    words.push(0xBEFE_040C); // s_mov_b64 exec, s[12:13]
+    built(&words)
+}
+
+#[test]
+fn a_skip_around_lane_local_work_is_left_out_by_default() {
+    let p = a_skip_around(&[0x7E02_0214]); // v_mov_b32 v1, s20
+    let form = without_skips(&p, false).expect("left out");
+    assert_eq!(branches_named(&form, "s_cbranch_execz"), 0);
+}
+
+#[test]
+fn a_skip_around_lane_local_work_stays_when_plain_skips_are_kept() {
+    let p = a_skip_around(&[0x7E02_0214]); // v_mov_b32 v1, s20
+    assert!(with_plain_skips_kept(|| without_skips(&p, false)).is_none());
+}
+
+#[test]
+fn a_skip_around_a_lane_read_is_left_out_even_when_plain_skips_are_kept() {
+    let p = a_skip_around(&[0x7E28_0501]); // v_readfirstlane_b32 s20, v1
+    let form = with_plain_skips_kept(|| without_skips(&p, true)).expect("left out");
+    assert_eq!(branches_named(&form, "s_cbranch_execz"), 0);
+}

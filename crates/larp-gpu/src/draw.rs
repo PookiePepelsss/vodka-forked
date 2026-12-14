@@ -3894,6 +3894,19 @@ impl State {
         ready
     }
 
+    /// Where `p` is the title's hair resolve, the tables of the hair's
+    /// colours it is about to read (`crate::hairtables`).
+    fn note_hair_tables(&self, p: &HostPipeline) {
+        if !p.stages.first().is_some_and(|s| crate::hairtables::resolves(&s.shader.hash)) {
+            return;
+        }
+        if let Some(&Root::Table(first)) = self.compute.first() {
+            crate::hairtables::note(crate::hairtables::VIEWS_AT.map(|at| {
+                self.heap_of(first + at).and_then(|_| crate::descriptor::view(first + at))
+            }));
+        }
+    }
+
     /// The bound heap holding `handle`.
     fn heap_of(&self, handle: u64) -> Option<&'static crate::descriptor::Heap> {
         self.heaps
@@ -5158,6 +5171,7 @@ impl State {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
         }
+        self.note_hair_tables(p);
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
@@ -7753,8 +7767,8 @@ impl State {
         // triangle list without VB expansion; GS rectangle pipelines draw the
         // title's 3 vertices as they are; others fall back to CPU VB expansion.
         let rect_mode = self.rect_mode();
-        let cpu_rects = self.topology == RECTANGLES && rect_mode == crate::pipeline::host::RectMode::None;
-        let expand_rects = self.topology == RECTANGLES && rect_mode == crate::pipeline::host::RectMode::ExpandTriangles;
+        let cpu_rects = rect_mode == Some(crate::pipeline::host::RectMode::None);
+        let expand_rects = rect_mode == Some(crate::pipeline::host::RectMode::ExpandTriangles);
         let ran = ready && (!cpu_rects || self.rectangles(list, vertices, first));
         if cpu_rects {
             // (the expansion set vertex buffers of its own on the host list)
@@ -7824,9 +7838,11 @@ impl State {
     }
 
     /// How the bound pipeline completes `RECTANGLES` (`HostPipeline::rects`).
-    fn rect_mode(&self) -> crate::pipeline::host::RectMode {
-        crate::pipeline::peek_host_pipeline(self.pipeline as This)
-            .map_or(crate::pipeline::host::RectMode::None, |p| p.rects)
+    fn rect_mode(&self) -> Option<crate::pipeline::host::RectMode> {
+        rectangle_mode(self.topology, || {
+            crate::pipeline::peek_host_pipeline(self.pipeline as This)
+                .map_or(crate::pipeline::host::RectMode::None, |p| p.rects)
+        })
     }
 
     /// Binds vertex buffers holding the rectangles of vertices `first..first
@@ -7934,8 +7950,8 @@ impl State {
         // Indexed rectangles are drawn by the rectangle geometry stage or
         // expanded directly for zero-GS vertex replacements (which take no VB/IB).
         let rect_mode = self.rect_mode();
-        let expand_rects = self.topology == RECTANGLES && rect_mode == crate::pipeline::host::RectMode::ExpandTriangles;
-        let lost = self.topology == RECTANGLES && rect_mode == crate::pipeline::host::RectMode::None;
+        let expand_rects = rect_mode == Some(crate::pipeline::host::RectMode::ExpandTriangles);
+        let lost = rect_mode == Some(crate::pipeline::host::RectMode::None);
         if lost {
             once!("rectangles: indexed ones not drawn");
         }
@@ -8060,6 +8076,9 @@ impl State {
                 p.compute, p.mesh, self.topology
             ));
             return false;
+        }
+        if kind == DISPATCH {
+            self.note_hair_tables(p);
         }
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {
@@ -8925,6 +8944,16 @@ fn describe(view: Option<&View>) -> String {
 /// The console's own primitive topologies.
 const TRIANGLE_FAN: u32 = 6;
 const RECTANGLES: u32 = 17;
+
+// Ordinary draws need no second lookup of the pending pipeline. Keep
+// a rectangle with CPU fallback distinct from a non-rectangle.
+#[inline]
+fn rectangle_mode(
+    topology: u32,
+    lookup: impl FnOnce() -> crate::pipeline::host::RectMode,
+) -> Option<crate::pipeline::host::RectMode> {
+    (topology == RECTANGLES).then(lookup)
+}
 const LINE_LOOP: u32 = 18;
 const QUADS: u32 = 19;
 const QUAD_STRIP: u32 = 20;
@@ -9037,6 +9066,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_rectangle_draws_consult_the_host_rectangle_mode() {
+        use crate::pipeline::host::RectMode;
+        for topology in [0, 1, 2, 3, 4, 5, 6, 16, 18, u32::MAX] {
+            assert_eq!(rectangle_mode(topology, || panic!("unexpected lookup")), None);
+        }
+        for mode in [RectMode::None, RectMode::GeometryShader, RectMode::ExpandTriangles] {
+            assert_eq!(rectangle_mode(RECTANGLES, || mode), Some(mode));
+        }
+    }
+
+    #[test]
+    fn direct_draw_state_distinguishes_unbound_rectangles_from_ordinary_draws() {
+        let mut state = State::default();
+        state.topology = 4;
+        assert_eq!(state.rect_mode(), None);
+        state.topology = RECTANGLES;
+        assert_eq!(state.rect_mode(), Some(crate::pipeline::host::RectMode::None));
+    }
     fn complete_binding_after_a_missing_target_must_refresh_the_gbuffer() {
         let resolve = |handle: u64| (handle != 0).then_some(handle);
         let incomplete = [1, 2, 0, 3, 4, 5, 6];
